@@ -1,0 +1,37 @@
+appId: com.networkdashboard.desktop
+productName: 网络看板
+copyright: Copyright © 2026 network-dashboard
+directories:
+  output: dist/appx
+files:
+  - main.js
+  - preload.js
+  - index.html
+  - renderer.js
+  - local-ui.js
+  - echarts.min.js
+  - icon.png
+  - userdict.txt
+  - package.json
+  - LICENSE
+  - PRIVACY.md
+  - lib/**/*
+  - node_modules/jieba-node/**/*
+asar: true
+win:
+  target:
+    - nsis
+  icon: icon.png
+# Microsoft Store 的 Product identity 来自 Partner Center。
+# 不要用 package.json 的 name 作为 identityName，否则 Store 会提示包标识无效。
+# Store 上传包保持未签名，审核通过后由 Microsoft 自动签名。
+appx:
+  identityName: vilotime.6251262C744FD
+  publisher: "CN=4BC33F89-045B-41D3-84D2-C2BCC5B80B55"
+  publisherDisplayName: vilotime
+  displayName: 网络看板
+  applicationId: NetworkDashboard
+  artifactName: "NetworkDashboard-${version}.${ext}"
+  backgroundColor: "#0a0a0b"
+  languages:
+    - zh-CN

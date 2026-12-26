@@ -58,7 +58,7 @@
 - **大模型分析**：在设置中填写自己的 API Key、接口地址和模型；事件分析会检索公开报道并拉取正文，自定义事件分析会基于本地时间线生成简报；结果缓存到本地。
 - **数据模式**：本地模式与服务器模式互斥显示，在「数据源」页或「设置选项」页切换。
 - **原生窗口**：保留 Windows 原生右上角窗口控制，隐藏系统标题栏，不需要自绘窗口按钮。
-- **本地优先**：没有开发者后台，没有账号体系，没有遥测。
+- **本地优先**：没有项目后台或中转服务，没有账号体系，没有遥测。
 
 ## 快速开始
 
@@ -74,9 +74,9 @@ npm start
 
 本地模式首次启动会自动加入并拉取默认 RSS 源，也可以在「数据源」页自行增删。
 
-### 参考服务器
+### 示例服务器
 
-参考服务器只需要 Node.js 18+，不依赖 npm 包：
+`server/` 只是协议示例实现，不是本应用的组成部分。示例服务器只需要 Node.js 18+，不依赖 npm 包：
 
 ```bash
 cd network-dashboard/server
@@ -84,7 +84,7 @@ cp sources.example.json sources.json
 TOKEN=change-me node server.js
 ```
 
-或从仓库根目录执行 `npm run server`。默认监听 `127.0.0.1:8787`。公网部署、HTTPS 反向代理、frp、systemd / NSSM 等服务端配置见 [`server.md`](server.md)。
+默认监听 `127.0.0.1:8787`。`server/` 目录只是服务器协议的示例实现，不会被包含在客户端安装包或 AppX 中；实际部署时可自行改写，或使用你自己的服务器。公网部署、HTTPS 反向代理、frp、systemd / NSSM 等服务端配置见 [`server.md`](server.md)。
 
 然后在客户端「设置选项 → 自建服务器」中填写：
 
@@ -100,7 +100,7 @@ TOKEN=change-me node server.js
 ## 数据与隐私
 
 - 本地模式的数据保存在 Electron `userData` 目录下的 `data` 子目录，路径可在应用设置中查看和打开。
-- 服务器模式保存服务器快照和来源缓存，但不上传到开发者服务器。
+- 服务器模式保存服务器快照和来源缓存；同步数据来自用户自行配置的服务器，不上传到项目维护者。
 - 应用不包含遥测、埋点、崩溃上报、广告或隐藏后台任务。
 - 只有用户主动点击「分析事件」时，才会访问必应搜索、相关新闻网页和用户配置的模型接口。
 - 使用 frp 时，`frpc` 由用户自行提供；应用不会随包分发 `frpc`。
@@ -119,7 +119,7 @@ TOKEN=change-me node server.js
 | `settings.json` | 数据模式、服务器 / frp 配置、大模型配置等 |
 | `origin-chart-cache.json` | 旧版只读图表适配的缓存（仅在启用兼容授权时生成） |
 
-更完整的隐私说明见 [`PRIVACY.md`](PRIVACY.md)。该文件目前是上架前草案，正式发布前需要补齐开发者联系方式。
+更完整的隐私说明见 [`PRIVACY.md`](PRIVACY.md)。
 
 ## 统计口径与图表
 
@@ -147,12 +147,12 @@ npm run dist
 npm run dist:appx
 ```
 
-`dist:appx` 使用 Windows 10+ 的 AppX 打包工具；当前 `build.appx.languages` 只配置了 `zh-CN`。没有配置签名证书时生成的是未签名测试包；提交 Microsoft Store 前，需要把 `build.appx.identityName`、`publisher` 等身份字段设置成 Partner Center 中的实际值。
+`dist:appx` 使用 Windows 10+ 的 AppX 打包工具，输出到 `dist/appx/`；当前 `electron-builder.yml` 的 `appx.languages` 只配置了 `zh-CN`，`identityName` 和 `publisher` 已填入当前 Microsoft Store 应用身份。如果更换应用或重新关联 Partner Center，请同步替换这些身份字段。没有配置签名证书时生成的是未签名包。
 
 - 服务端参考实现无需安装 npm 依赖。
 - 这是 Windows 桌面应用工程；跨平台运行前需要自行验证原生窗口、frp 和打包配置。
 - 修改 JavaScript 后至少执行 `node --check <文件>`；提交前不要包含 API Key、服务器令牌、frp 凭据、`server/sources.json`、`snapshots.json` 或 `remote-*.json` 等个人数据。
-- 商店提交需要应用图标、截图、描述、分类、年龄分级、隐私政策 URL；`PRIVACY.md` 可以作为底稿。MSIX 打包时在 `package.json` 的 `build` 中补充 `appxIdentityName`、`publisher` 等 Partner Center 身份字段。
+- 商店提交需要应用图标、截图、描述、分类、年龄分级、隐私政策 URL；`PRIVACY.md` 可以作为底稿。AppX / MSIX 的应用身份字段在 `electron-builder.yml` 的 `appx` 下维护。
 
 ## 已知限制
 

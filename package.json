@@ -9,48 +9,13 @@
   "license": "MIT",
   "scripts": {
     "start": "node scripts/start.js",
-    "server": "node server/server.js",
     "pack": "electron-builder --win --dir",
     "dist": "electron-builder --win",
-    "dist:appx": "electron-builder --win appx"
+    "dist:appx": "electron-builder --win appx --x64"
   },
   "devDependencies": {
     "electron": "^39.8.10",
     "electron-builder": "^24.13.3"
-  },
-  "build": {
-    "appId": "com.networkdashboard.desktop",
-    "productName": "网络看板",
-    "copyright": "Copyright © 2026 network-dashboard",
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "files": [
-      "main.js",
-      "preload.js",
-      "index.html",
-      "renderer.js",
-      "local-ui.js",
-      "echarts.min.js",
-      "icon.png",
-      "userdict.txt",
-      "lib/**/*",
-      "node_modules/jieba-node/**/*"
-    ],
-    "win": {
-      "icon": "icon.png"
-    },
-    "appx": {
-      "applicationId": "NetworkDashboard",
-      "displayName": "网络看板",
-      "publisherDisplayName": "网络看板",
-      "languages": [
-        "zh-CN"
-      ],
-      "backgroundColor": "#0a0a0b",
-      "showNameOnTiles": true
-    }
   },
   "dependencies": {
     "jieba-node": "^1.0.1"

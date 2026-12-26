@@ -174,7 +174,7 @@
     const ok = byId('src-delete-ok');
     const cancel = byId('src-delete-cancel');
     if (body) {
-      body.textContent = `确定要删除数据源「${source.name || '未命名数据源'}」吗？删除后，该数据源已抓取的内容也会一起移除。`;
+      body.textContent = `确定要删除数据源「${source.name || '未命名数据源'}」吗？`;
     }
     if (ok) ok.disabled = false;
     if (cancel) cancel.disabled = false;
