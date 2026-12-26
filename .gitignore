@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.log
+
+# 服务端本地数据（用户部署后生成，不入库）
+server/sources.json
+server/status.json
+server/snapshots.json
+server/*.tmp

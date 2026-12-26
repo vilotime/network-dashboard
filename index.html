@@ -1,0 +1,3500 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <!-- 首帧即深色：防止 HTML/CSS 解析完成前的白底闪烁 -->
+  <style>body { background-color: #0a0a0b; margin: 0; }</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <!-- 内容安全策略：渲染进程只跑本地脚本，不允许任何外连。
+       页面里只显示服务端给的标题/链接，一旦有内容注入，脚本也拿不到网络出口，
+       拿不到明文 Key 也传不出去。 -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'" />
+  <title>网络看板</title>
+  <!-- ECharts 本地依赖（npm 安装，不走 CDN；离线/被墙环境也能用） -->
+  <script src="echarts.min.js"></script>
+  <style>
+    :root {
+      --bg: #0a0a0b;
+      --panel: #141416;
+      --panel-border: #26262a;
+      --text: #e8e8ec;
+      --muted: #8a8a90;
+      --accent: #4ade80;
+      --danger: #f87171;
+      --warn: #fbbf24;
+      --link: #67e8f9;
+      --sidebar-w: 252px;
+      /* 数值统一规范（热度 / 指数 / 名次 / 计数）：一律中性灰，绿色只留给图表和链接 */
+      --num: #a0a0a0;       /* 热度、指数等主要数值：浅灰 */
+      --num-dim: #888888;   /* 名次、计数等次级数值：中灰 */
+    }
+    * { box-sizing: border-box; }
+    /* 全局：被 [hidden] 标记的元素必须真的不显示。
+       浏览器默认的 [hidden]{display:none} 是很弱的规则，.card 之类自带 display:flex 的类
+       会把它盖掉（导致 el.hidden = true 形同虚设），所以这里强制一次。 */
+    [hidden] { display: none !important; }
+
+    /* 圆角层级（macOS 风格：越外层越大，不要全用一个值）
+         12px  窗口级表面：最外层容器、模态框、免责声明弹窗、原生 select 弹层
+         10px  数据卡片：图表卡片、列表卡片、大模型分析块、设置卡片、抽屉里的节点草稿
+          6px  交互组件：按钮、输入框、下拉菜单/菜单项、日历与时间格子、悬浮提示
+          4px  微小标签：平台标签、BETA / NEW 徽标、状态 Badge、节点小标签
+       例外（保持原样）：窗口红绿灯 .win-btn 是 macOS 圆形按钮；滚动条 / 滑块本来就是胶囊。 */
+
+    /* macOS 浮层滚动条：极细（4px）、轨道透明，滑块平时隐形，
+       只在滚动中（.is-scrolling，由 JS 加/去）或鼠标悬到滑块上时浮现 */
+    :root { color-scheme: dark; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; background: transparent; }
+    ::-webkit-scrollbar-track { background: transparent; border: none; }
+    ::-webkit-scrollbar-thumb {
+      background: transparent;
+      border-radius: 999px;
+      min-height: 32px;
+    }
+    .is-scrolling::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+    .is-scrolling::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.32); }
+    ::-webkit-scrollbar-corner { background: transparent; }
+    html, body {
+      height: 100%;
+      /* macOS 标准字体栈：优先系统 UI 字体（macOS 上是 SF / San Francisco，Windows 上落到 Segoe UI），
+         中文依次回落 PingFang SC / 微软雅黑 */
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", system-ui, sans-serif;
+      /* 全局开启字体平滑：深色背景下字形更细更精致（macOS 上生效；Windows 上 Chromium 会忽略这两条） */
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      -webkit-text-size-adjust: 100%;
+      /* 全局基准字号与行高：具体组件再各自覆盖 */
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    /* 最外层容器圆角 12px：无边框窗口自己不会圆角，靠这层 + overflow:hidden 裁掉内部直角。
+       注：窗口不是透明窗口，系统层面四角仍是直角——要让系统边缘也圆需要 transparent:true，
+       那会牺牲最小化/还原的 DWM 动画，这里不做。 */
+    html { background: #0a0a0b; }   /* 首帧即深色：避免白底闪一下 */
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      overflow: hidden;       /* 配合下面的圆角，裁掉内部元素的直角 */
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      /* 全站禁止选中：内容只给看，不能被选中拷走。
+         输入框单独放开（见下面的 input/textarea 规则）——用户自己要打字的地方照常工作 */
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    /* 输入框里恢复正常的选中 / 复制 / 粘贴 */
+    input, textarea, [contenteditable="true"] {
+      -webkit-user-select: text;
+      user-select: text;
+    }
+    /* 启动阶段：授权状态拉回来之前先别显示主界面，避免锁定态先闪一下正常布局 */
+    body.access-pending .app { visibility: hidden; }
+    .app { display: flex; flex: 1; min-height: 0; }
+
+    /* ================= 顶部拖拽区（unibody：整窗即应用） ================= */
+    /* 顶部 48px 全宽透明拖拽条：只负责拖动窗口，不占布局高度（fixed 脱离文档流），
+       下方侧边栏 / 主内容各自用 padding-top: 60px 让开这块区域。
+       拖动交给系统（-webkit-app-region: drag = HTCAPTION），贴靠、DPI 换算、双击最大化
+       都由 Windows 处理；代价是右键会弹出原生窗口菜单，这个代价我们接受。
+       以前是 renderer.js 自己 setPosition 搬窗口，在高缩放机器上会把窗口还原成
+       错误尺寸（界面像被拉长），所以改回系统拖动。 */
+    .titlebar {
+      position: fixed; left: 0; right: 0; top: 0; height: 48px; z-index: 30;
+      background: transparent; border: none; padding: 0;
+      -webkit-app-region: drag; user-select: none;
+    }
+    /* Beta / NEW 徽标：和「追踪」按钮同一套框（无填充、1px 描边、6px 圆角），
+       只是描边和文字换成绿色；尺寸写死 34×17、10px 字，免得拉丁字母比汉字宽、也比 11px 的按钮显大 */
+    .badge-beta, .badge.badge-new {
+      display: inline-block; box-sizing: border-box; padding: 0;
+      width: 34px; height: 17px;
+      background: none; color: var(--accent);
+      border: 1px solid rgba(74, 222, 128, 0.55); border-radius: 4px;
+      font-size: 10px; font-weight: 400; letter-spacing: 0;
+      line-height: 15px; text-align: center;
+    }
+    /* Beta 挂在主页正文（17px 标题）右侧 */
+    .badge-beta { margin-left: 8px; vertical-align: 3px; }
+    /* 红绿灯容器：固定在窗口左上角，直径 14pt、间距 8pt、距顶 16pt、距左 20pt；
+       自身 no-drag，鼠标落在圆点上不会被拖拽条吞掉 */
+    .traffic-lights {
+      position: absolute; left: 20px; top: 16px;
+      display: flex; gap: 8px; align-items: center; -webkit-app-region: no-drag;
+    }
+    .win-btn {
+      width: 14px; height: 14px; padding: 0; border: none; border-radius: 50%;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      background: #454549;
+      /* 一圈深色描边 + 顶部一道高光，mac 的圆点不是纯平色块 */
+      box-shadow:
+        inset 0 0 0 0.5px rgba(0, 0, 0, 0.22),
+        inset 0 0.5px 0.5px rgba(255, 255, 255, 0.28);
+      transition: filter 0.12s ease;
+    }
+    /* 符号画布跟着圆点放大：viewBox 仍是 12×12，等比缩放到 14px，形状比例保持不变 */
+    .win-btn svg {
+      width: 14px; height: 14px; display: block;
+      opacity: 0; transition: opacity 0.1s ease;
+    }
+    .win-btn svg path {
+      fill: none; stroke: rgba(0, 0, 0, 0.62); stroke-width: 1.2;
+      stroke-linecap: round; stroke-linejoin: round;
+    }
+    /* 颜色：关闭=红、最小化=黄、最大化=绿（DOM 顺序也按这个排），带极轻的纵向渐变 */
+    .win-btn.win-close { background: linear-gradient(180deg, #ff6b63, #ff5148); }
+    .win-btn.win-min   { background: linear-gradient(180deg, #fec33f, #f8b21e); }
+    .win-btn.win-max   { background: linear-gradient(180deg, #33cd4b, #1fba38); }
+    /* 悬停整组：三个符号一起浮出来（macOS 的行为）。显隐改由 JS 加 .glyphs-on 控制：
+       窗口尺寸变化后 :hover 会卡在按过的那颗上，指针移开了符号也不消失 */
+    .traffic-lights.glyphs-on .win-btn svg { opacity: 1; }
+    .win-btn:active { filter: brightness(0.93); }
+    .win-btn:active svg path { stroke: rgba(0, 0, 0, 0.8); }
+    /* 窗口失焦时整组变灰（macOS 的未激活态） */
+    body.window-inactive .traffic-lights .win-btn { background: #454549; }
+    body.window-inactive .traffic-lights .win-btn svg { opacity: 0; }
+    body.window-inactive .win-btn:hover { filter: none; }
+
+    /* ================= 侧边栏（macOS HIG 风格） ================= */
+    /* 顶部 48px 留给拖拽条和红绿灯，左右 16px 统一边距；不再有「控制台」大标题 */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex: 0 0 var(--sidebar-w);
+      background: #111113;
+      border-right: 1px solid var(--panel-border);
+      display: flex;
+      flex-direction: column;
+      padding: 48px 16px 10px;
+      overflow-y: auto;
+    }
+    /* 导航项：14px 图标 + 13px 文字，6px/10px 内边距，悬停与选中都用白色透明度区分 */
+    .side-nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: 4px; }
+    .nav-btn {
+      display: flex; align-items: center; gap: 8px;
+      text-align: left; background: transparent; color: #888888;
+      border: none; border-radius: 6px; padding: 6px 10px;
+      font-size: 13px; font-weight: 400; cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    /* Lucide 图标：24 的 viewBox 缩到 14px 显示，描边宽度保持图库默认的 2 */
+    .nav-btn svg {
+      width: 14px; height: 14px; flex: 0 0 14px;
+      fill: none; stroke: currentColor; stroke-width: 2;
+      stroke-linecap: round; stroke-linejoin: round;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.05); color: #d6d6d6; }
+    .nav-btn.active {
+      background: rgba(255, 255, 255, 0.1); color: #ffffff; font-weight: 500;
+    }
+    .side-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; padding: 0; }
+    .side-group.hidden { display: none; }
+    /* 分组标签：弱化的全大写风格小标题 */
+    .side-label {
+      display: block; color: #666666; font-size: 11px; font-weight: 600;
+      margin: 20px 0 8px; letter-spacing: 0.02em;
+    }
+    .side-group input[type="range"] {
+      width: 100%; background: transparent; color: var(--text);
+      border: none; padding: 0; font-size: 13px; outline: none;
+    }
+    .range-line { display: flex; align-items: center; gap: 10px; }
+    .range-line input[type="range"] { flex: 1; padding: 0; }
+    .range-line span { flex: 0 0 26px; text-align: right; color: #a0a0a0; font-size: 12px; }
+
+    /* 表单控件默认不继承字体：不显式声明就会落到系统默认（中文 Windows 上是宋体），
+       全站到处都是按钮/输入框/下拉框，所以这条必须给全 */
+    button, input, select, textarea, optgroup, option,
+    table, td, th, label { font-family: inherit; }
+    /* ---- 统一美化下拉框 ---- */
+    select {
+      appearance: none;
+      -webkit-appearance: none;
+      width: auto;
+      background: #1c1c1e
+        url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%238e8e93'/%3E%3C/svg%3E")
+        no-repeat right 10px center;
+      color: #f2f2f7;
+      border: 1px solid #333333;
+      border-radius: 6px;
+      padding: 6px 30px 6px 10px;
+      font-size: 13px;
+      outline: none;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    select:hover { border-color: #48484a; background-color: #232325; }
+    select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15); }
+    select option { background: #1c1c1e; color: #f2f2f7; }
+    .side-group select { width: 100%; }
+    /* 自绘下拉框（替代原生 select：原生弹窗是系统方角样式，无法定制） */
+    .dd { position: relative; }
+    .dd-trigger {
+      width: 100%; box-sizing: border-box;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: #1c1c1e; color: #f2f2f7; border: 1px solid #333333;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; cursor: pointer;
+      outline: none; text-align: left;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .dd-trigger:hover { border-color: #48484a; background-color: #232325; }
+    .dd-trigger[aria-expanded="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15); }
+    .dd-caret { color: #8e8e93; display: inline-flex; flex-shrink: 0; }
+    /* 抽屉里的下拉：菜单挂在 body 上，层级要压过遮罩(200)/抽屉(201) */
+    .dd-menu.dd-float { z-index: 560; }  /* 盖在各类应用内弹窗（最高 521）之上 */
+    .dd-menu {
+      position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 70;
+      background: #1c1c1e; border: 1px solid #333333; border-radius: 6px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+      padding: 4px; max-height: 240px; overflow-y: auto; display: none;
+      animation: pickIn 0.14s ease;
+    }
+    .dd-menu.open { display: block; }
+    .dd-item {
+      padding: 6px 10px; border-radius: 6px; font-size: 13px; color: #d6d6d6;
+      cursor: pointer; transition: background 0.12s ease;
+    }
+    .dd-item:hover { background: rgba(255, 255, 255, 0.06); color: #ffffff; }
+    .dd-item.active { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
+
+    /* 自绘日期 / 时间选择器（替代原生 input[type=date/time] 的系统弹窗） */
+    .dd-value {
+      width: 100%; box-sizing: border-box;
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;
+      cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .dd-value:hover { border-color: #46464c; }
+    .dd-value.open, .dd-value:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .dd-calendar { width: 248px; right: auto; padding: 10px; }
+    /* 头部与「今天/清空」固定，日历主体独立滚动 */
+    .dd-calendar.open { display: flex; flex-direction: column; overflow: hidden; }
+    .dd-cal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+    .dd-cal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .dd-cal-title { font-size: 13px; font-weight: 600; color: var(--text); }
+    .dd-cal-nav {
+      cursor: pointer; width: 22px; height: 22px; display: inline-flex;
+      align-items: center; justify-content: center; border-radius: 6px;
+      color: #9a9aa0; font-size: 15px; user-select: none;
+    }
+    .dd-cal-nav:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+    .dd-cal-week {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px;
+      margin-bottom: 4px; color: var(--muted); font-size: 11px; text-align: center;
+    }
+    .dd-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+    .dd-cal-day {
+      height: 26px; display: flex; align-items: center; justify-content: center;
+      border-radius: 6px; font-size: 12px; cursor: pointer; color: var(--text);
+      user-select: none; transition: background 0.1s ease;
+    }
+    .dd-cal-day:hover { background: rgba(74, 222, 128, 0.1); }
+    .dd-cal-day.other { color: #5a5a60; }
+    .dd-cal-day.selected { background: rgba(74, 222, 128, 0.16); color: var(--accent); font-weight: 600; }
+    .dd-cal-foot { display: flex; justify-content: space-between; margin-top: 8px; padding-top: 6px; border-top: 1px solid #26262a; }
+    .dd-cal-foot span { font-size: 11px; color: var(--link); cursor: pointer; user-select: none; }
+    .dd-cal-foot span:hover { text-decoration: underline; }
+    .dd-timepicker { width: 132px; right: auto; }
+    .dd-time-wrap { display: flex; gap: 8px; height: 168px; }
+    .dd-time-col { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+    .dd-time-item {
+      padding: 5px 8px; border-radius: 6px; font-size: 12px; text-align: center;
+      cursor: pointer; color: var(--text); user-select: none; transition: background 0.1s ease;
+    }
+    .dd-time-item:hover { background: rgba(74, 222, 128, 0.1); }
+    .dd-time-item.selected { background: rgba(74, 222, 128, 0.16); color: var(--accent); font-weight: 600; }
+    /* Chromium 135+（Electron 39 起）：自定义下拉菜单渲染 —— 圆角深色菜单，替代系统方角弹窗 */
+    @supports (appearance: base-select) {
+      select { appearance: base-select; }
+      select::picker-icon { display: none; }
+      select::picker(select) {
+        margin: 6px 0 0;
+        padding: 6px;
+        background: #1c1c1e;
+        border: 1px solid #333338;
+        border-radius: 12px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+        color: var(--text);
+      }
+      select option {
+        padding: 7px 10px;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font-size: 13px;
+        font-family: inherit;
+      }
+      select option:hover { background: rgba(74, 222, 128, 0.1); }
+      select option:checked { background: rgba(74, 222, 128, 0.14); color: var(--accent); }
+    }
+    .checkbox-line { display: flex; align-items: center; gap: 8px; line-height: 1.2; color: var(--text); font-size: 13px; }
+    /* 没有分析内容时「重新生成」没有意义：整体变淡并吃掉鼠标事件 */
+    .checkbox-line.is-disabled { opacity: 0.4; pointer-events: none; }
+    /* 弱化过的过滤项（例如「仅展示有动态发展的事件」）：整体灰一档，不抢眼但仍可点 */
+    .checkbox-line--muted { color: #888888; font-size: 12px; }
+    /* 侧栏里的过滤项离上面的下拉框远一点，不要贴着 */
+    #sb-events .checkbox-line { margin-top: 8px; }
+
+    /* ================= 自绘勾选框 / 滑块（替换原生控件） ================= */
+    /* 勾选框（全站统一）：12×12、3px 圆角；未选中是极细灰边 + 透明底，
+       选中是柔和绿 #27c93f（opacity .8）；聚焦一圈柔光环，禁用整体变淡 */
+    input[type="checkbox"] {
+      appearance: none; -webkit-appearance: none;
+      flex: 0 0 auto; width: 12px; height: 12px; margin: 0;
+      border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 4px;
+      background: transparent; position: relative; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    input[type="checkbox"]:hover {
+      border-color: rgba(255, 255, 255, 0.32); background: rgba(255, 255, 255, 0.04);
+    }
+    input[type="checkbox"]:checked,
+    input[type="checkbox"]:checked:hover {
+      background: rgba(39, 201, 63, 0.8); border-color: rgba(39, 201, 63, 0.8);
+    }
+    input[type="checkbox"]:checked::after {
+      content: ''; position: absolute; inset: 0;
+      background: center / 9px 9px no-repeat
+        url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.6 8.4l3.1 3.1 5.7-6.3' fill='none' stroke='%230b0d12' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    }
+    input[type="checkbox"]:focus-visible {
+      outline: none; box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.18);
+    }
+    input[type="checkbox"]:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* 滑块：4px 圆角轨道 + 实心绿拇指；已走过的部分用渐变填色（--fill 由 JS 算） */
+    /* 滑块：轨道压暗到系统灰，拇指改成白色圆点（macOS 深色外观的滑杆） */
+    input[type="range"] {
+      appearance: none; -webkit-appearance: none;
+      height: 14px; padding: 0; margin: 0; background: transparent; cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-runnable-track {
+      height: 4px; border-radius: 999px; border: none;
+      background: linear-gradient(
+        90deg,
+        rgba(74, 222, 128, 0.45) 0%, rgba(74, 222, 128, 0.45) var(--fill, 0%),
+        #2c2c2e var(--fill, 0%), #2c2c2e 100%
+      );
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      appearance: none; -webkit-appearance: none;
+      width: 13px; height: 13px; border-radius: 50%; margin-top: -4.5px;
+      background: #f5f5f7; border: none;
+      box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.55);
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+    input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.06); }
+    input[type="range"]:active::-webkit-slider-thumb {
+      transform: scale(1.12); box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.1);
+    }
+    input[type="range"]:focus-visible { outline: none; }
+    input[type="range"]:focus-visible::-webkit-slider-thumb {
+      box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.12);
+    }
+    input[type="range"]:disabled { opacity: 0.4; cursor: not-allowed; }
+    /* 吸顶 header 右上角：状态圆点 + 最近采集时间 + 刷新按钮（macOS 风格：小号、浅描边、6px 圆角） */
+    .sticky-header > .header-actions {
+      flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+      font-size: 12px; color: var(--muted); white-space: nowrap;
+    }
+    .header-sep { width: 1px; height: 12px; background: rgba(255, 255, 255, 0.12); }
+    /* 勿扰中：刷新按钮左边的小铃铛（斜杠）图标，悬停显示剩余时间 */
+    .dnd-bell {
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--warn); cursor: default;
+    }
+    .dnd-bell[hidden] { display: none !important; }
+    .dnd-bell svg { width: 14px; height: 14px; display: block; }
+    /* 状态：文字保持中性灰，只有前面的圆点跟着连接状态变色（实时=绿 / 连接中=黄 / 失败=红） */
+    #status {
+      display: inline-flex; align-items: center; gap: 6px;
+      max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    #status::before {
+      content: ""; flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%;
+      background: #6b6b70;                       /* 没有状态时灰点 */
+    }
+    #status.status--live::before { background: var(--accent); }
+    #status.status--connecting::before { background: var(--warn); }
+    #status.status--error::before { background: var(--danger); }
+    /* 版本过旧：客户端与服务端版本不一致，服务端已拒绝通信 */
+    #status.status--outdated { color: #f87171; }
+    #status.status--outdated::before { background: #f87171; }
+    .refresh-btn {
+      display: inline-flex; align-items: center; gap: 4px;
+      height: 24px; padding: 0 10px; border-radius: 6px;
+      background: rgba(255, 255, 255, 0.06); color: #e5e5ea;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 12px; font-weight: 500; cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .refresh-btn:hover { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.2); color: #ffffff; }
+    .refresh-btn:active { background: rgba(255, 255, 255, 0.16); }
+    /* 刷新图标用内联 SVG（Lucide 的 rotate-cw），和侧栏导航、红绿灯同一套画法；
+       不用 ⟳ 这种字符：字体不同渲染出来的粗细/大小都不一样，还依赖字体是否带这个字形 */
+    .refresh-btn .refresh-icon {
+      width: 13px; height: 13px; flex: 0 0 13px;
+      fill: none; stroke: currentColor; stroke-width: 2;
+      stroke-linecap: round; stroke-linejoin: round;
+    }
+
+    /* ================= 主区域 ================= */
+    /* 滚动容器：固定高度 + overflow-y:auto，负责整页滚动；
+       吸顶 header 是它的直接子元素，祖先链上不允许出现 overflow: hidden */
+    .main-scroll-container {
+      flex: 1; min-width: 0; height: 100%;
+      display: flex; flex-direction: column;
+      overflow-y: auto; overflow-x: hidden;
+      /* 常驻 4px 滚动条槽位：内容变长/变短时不会因为滚动条出现而左右跳一下（缩放窗口时最明显） */
+      scrollbar-gutter: stable;
+      padding: 0 24px 24px;        /* 底部留白：最下面的卡片不贴窗口边缘 */
+    }
+    /* 吸顶 Header：毛玻璃 + 极细分隔线；上下 16px 内边距，
+       左右用负 margin 抵消容器的 24px，让底色铺满整行、文字与卡片对齐 */
+    .sticky-header {
+      position: sticky; top: 0; z-index: 50; flex: 0 0 auto;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      margin: 0 -24px 16px;
+      padding: 16px 24px;
+      background-color: rgba(18, 18, 18, 0.8);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      /* 顶部 48px 拖拽区被这个 header 覆盖，所以 header 的空白处也要能拖动窗口：
+         同样交给系统拖动（app-region: drag），里面可点击的控件单独标 no-drag */
+      -webkit-app-region: drag; user-select: none;
+    }
+    /* 吸顶 header 里的交互控件不能吃拖拽事件，否则点刷新/点下拉会变成搬窗口；
+       右侧状态区整块也标 no-drag：那一带有 hover 提示，拖拽区会吞掉鼠标事件 */
+    .sticky-header .header-actions,
+    .sticky-header button,
+    .sticky-header input,
+    .sticky-header select,
+    .sticky-header .dd,
+    .sticky-header .dd-trigger,
+    .sticky-header label,
+    .sticky-header a { -webkit-app-region: no-drag; }
+    /* 拖动窗口期间：毛玻璃每帧重算会让 header 底边闪，临时换成不透明纯色 */
+    body.resizing .sticky-header {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      background-color: #121212;
+    }
+    /* 缩放时也不给卡片做任何过渡，避免边长变化被“补间”成抖动 */
+    body.resizing .card,
+    body.resizing .metric,
+    body.resizing .wc-item { transition: none !important; }
+    /* 内容区：普通页面按内容自然高度撑开（容器滚）；
+       事件追踪 / 自定义事件 / 任务监控 / 授权管理 / 数据源要「整页不滚」，用剩余高度撑满 */
+    .content-body { flex: 0 0 auto; display: block; }
+    .content-body:has(#page-events.active),
+    .content-body:has(#page-custom.active),
+    .content-body:has(#page-monitor.active),
+    .content-body:has(#page-admins.active),
+    .content-body:has(#page-rank.active),
+    .content-body:has(#page-notice.active),
+    .content-body:has(#page-sources.active) { flex: 1 1 auto; min-height: 0; }
+
+    #page-events.active, #page-custom.active,
+    #page-monitor.active, #page-admins.active,
+    #page-rank.active, #page-notice.active,
+    #page-sources.active { height: 100%; }
+
+    /* 右侧滚动容器沿用全局的极细浮层滚动条（4px，滚动时才浮现），这里不再单独配色 */
+    .main-scroll-container::-webkit-scrollbar { width: 4px; }
+    .main-scroll-container::-webkit-scrollbar-track { background: transparent; }
+
+    .title { font-size: 20px; font-weight: 600; }
+    .sub { color: var(--muted); font-size: 12px; }
+    /* 窗口拉窄时的吸顶 header：标题单行省略、时间不换行，避免整行被挤成两行导致下面的内容跳一下 */
+    .sticky-header > .title {
+      min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .sticky-header > .sub { flex: 0 0 auto; white-space: nowrap; }
+
+    /* 指标行 */
+    .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .metric {
+      background: var(--panel); border: 1px solid var(--panel-border);
+      border-radius: 10px; padding: 12px 14px;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+    }
+    .metric-label { color: var(--muted); font-size: 12px; }
+    .metric-value { color: var(--text); font-size: 20px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+    /* 方形卡片网格：2 列 × 2 行 */
+    .board-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .bottom-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 980px) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .board-grid, .bottom-grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--panel-border);
+      border-radius: 10px; display: flex; flex-direction: column;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+      min-width: 0; overflow: hidden;
+      height: 420px;            /* 所有卡片固定大小：内容再多也不撑高，内部滚动 */
+    }
+    .card-head {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+      padding: 12px 16px 6px; flex-shrink: 0; flex-wrap: wrap; row-gap: 6px;
+    }
+    .card-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    /* 详情卡片头：标题 + 查相似事件按钮同一行（事件追踪页） */
+    .head-title-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .head-title-line .btn { padding: 2px 10px; font-size: 12px; }
+    /* 事件详情元信息：统计/阶段一行，起止时间另起一行 */
+    #event-meta { display: block; flex: 1 1 100%; line-height: 1.6; }
+    /* 自定义事件详情：四个按钮紧凑左对齐 */
+    .card-head.custom-head { align-items: center; }
+    .head-actions { display: flex; gap: 8px; width: 100%; justify-content: flex-start; }
+    /* 和「事件追踪」的「查相似事件」等高：同一套内边距与字号 */
+    .head-actions .btn { flex: 0 0 auto; padding: 2px 10px; font-size: 12px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .card-body { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 12px; }
+    /* 自定义事件编辑工具栏：左侧与卡片头的「完成编辑」按钮对齐（头部左内边距 16px，body 12px） */
+    #custom-edit-bar { padding-left: 4px; }
+    /* 图表容器自建层叠上下文：ECharts 的悬浮提示（内部 z-index 很大）不会盖到吸顶标题栏上面 */
+    .chart { width: 100%; height: 100%; min-height: 0; position: relative; z-index: 1; }
+    /* 本地新上榜话题数：活跃时段列表 */
+    .active-slot-list {
+      height: 100%; overflow-y: auto; overscroll-behavior: contain;
+      padding: 2px 4px 4px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .active-slot {
+      display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
+      padding: 8px 10px; border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 8px; background: rgba(255, 255, 255, 0.02);
+    }
+    .active-slot-dot {
+      width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto;
+      background: var(--accent); box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.12);
+    }
+    .active-slot-time {
+      flex: 1; min-width: 0; font-size: 12px; color: #cfcfd6;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .active-slot-count {
+      flex: 0 0 auto; font-size: 12px; font-weight: 600; color: var(--accent);
+      white-space: nowrap;
+    }
+    /* ECharts 的 canvas 是显式像素尺寸：容器变宽的那一帧它比容器窄，右边会露出卡片底色，
+       看着就是“图表边缘在抖”。拖动窗口期间（body.resizing）让它始终铺满容器，
+       松手后撤掉这条规则，canvas 回到 ECharts 自己的精确尺寸（不会有拉伸模糊） */
+    body.resizing .chart canvas,
+    body.resizing .chart-freeze canvas { width: 100% !important; height: 100% !important; }
+    /* 事件/自定义事件详情：上面两个框收在屏幕约 50% 高度内；折线图占满详情卡 */
+    .detail-split { display: flex; flex-direction: column; gap: 6px; }
+    .detail-body { flex: 1; min-height: 0; display: flex; gap: 10px; }
+    .detail-body .chart-freeze { flex: 1 1 auto; height: 100%; min-height: 0; min-width: 0; }
+
+    /* 列表 */
+    .row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 6px; border-bottom: 1px solid #1a1a1d; }
+    .row:last-child { border-bottom: none; }
+    /* 加载骨架屏：行结构与真实行等高，加载前后不跳动 */
+    .sk-row { min-height: 52px; }
+    .sk-bar {
+      display: block; height: 13px; border-radius: 6px;
+      background: linear-gradient(90deg, #232327 0%, #2a2a2e 50%, #232327 100%);
+      background-size: 220% 100%;
+      animation: sk-shimmer 1.3s linear infinite;
+    }
+    .sk-bar-sm { height: 9px; width: 42%; margin-top: 8px; }
+    .sk-row-tr td { padding: 9px 10px; }
+    /* 任务监控的骨架行要和真实行等高（真实行 31px），否则数据到位时整张表会跳一下 */
+    table.mon .sk-row-tr td { padding: 5px 10px; height: 31px; vertical-align: middle; }
+    @keyframes sk-shimmer {
+      from { background-position: 130% 0; }
+      to { background-position: -130% 0; }
+    }
+    .row-rank {
+      flex: 0 0 26px; color: var(--num-dim); font-size: 12px; text-align: right;
+      font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; padding-top: 1px;
+    }
+    .row-main { flex: 1; min-width: 0; }
+    /* 标题行：标题独占一行，过长时自己省略 */
+    .row-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .row-title-line .row-title { flex: 0 1 auto; min-width: 0; }
+    /* NEW 徽标（序号与标题之间）：只占自己那一行，不给其他行留空位 */
+    .badge.badge-new { margin: 1px 0 0; flex: 0 0 auto; }
+    .row-title { color: var(--text); text-decoration: none; font-size: 13px; line-height: 1.45; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .row-title:hover { color: var(--accent); text-decoration: underline; }
+    .row-meta { color: var(--muted); font-size: 11px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    /* 事件追踪的列表：标题更亮更大、属性行压暗、序号更弱，降低视觉噪音 */
+    #events-rows .row-title { font-size: 14px; color: #ffffff; }
+    #events-rows .row-meta { font-size: 11px; color: var(--num-dim); }
+    #events-rows .row-rank { color: var(--num-dim); }
+    /* 热度 / 指数（跨平台的「指数 N」和单平台的原始热度共用这一个类）：
+       退居二线用浅灰，不再用绿色强调；数字等宽，位数对得齐 */
+    .row-heat {
+      flex: 0 0 auto; color: var(--num); font-size: 12px;
+      font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+    }
+    .badge { display: inline-block; background: #26262a; color: var(--link); border-radius: 4px; padding: 1px 7px; font-size: 11px; margin-right: 6px; }
+    .row-track {
+      flex: 0 0 auto; color: var(--link); font-size: 11px;
+      border: 1px solid #333338; border-radius: 4px; padding: 1px 8px;
+      cursor: pointer; margin-right: 8px; user-select: none;
+    }
+    .row-track:hover { color: var(--accent); border-color: rgba(74, 222, 128, 0.55); }
+    .empty { color: var(--muted); font-size: 13px; padding: 16px 8px; }
+
+    /* 任务监控：采集明细卡片随窗口高度自适应 */
+    .monitor-table { height: calc(100vh - 220px); min-height: 280px; }
+    /* 任务监控：指标行固定，下面对半分给「最近 60 次采集」和「失败任务」两张卡片，
+       各自内部滚动（失败任务那栏占下半段约 38% 高度）。 */
+    #page-monitor.active { display: flex; flex-direction: column; gap: 14px; height: 100%; }
+    #page-monitor.active .metrics { flex: 0 0 auto; margin-bottom: 0; }
+    #page-monitor.active .card { flex: 1 1 0; min-height: 0; height: auto; }
+    #page-monitor.active .monitor-fail { flex: 0 1 38%; }
+    #page-monitor.active .monitor-fail .admin-count { margin-left: 6px; }
+
+    /* 纯 CSS 词云（与 origin 一致：字号/颜色随词频分档） */
+    /* 词云：绝对定位散列（位置由 JS 从中心向外螺旋计算），文字一律正向 */
+    .cloud {
+      position: relative; overflow: hidden;
+      padding: 6px; min-height: 0; height: 100%;
+    }
+    .wc-item {
+      position: absolute; white-space: nowrap; line-height: 1;
+      letter-spacing: 0.02em; cursor: default;
+      transition: color 0.12s ease, transform 0.12s ease;
+    }
+    .wc-item:hover { color: #ffffff !important; transform: scale(1.06); }
+    /* 量不到容器尺寸（页面隐藏）时的兜底排版 */
+    .cloud .wc-item--flow {
+      position: static; display: inline-block; margin: 0 12px 10px 0; color: #9a9aa0;
+    }
+
+    /* 事件 / 时间线 / LLM */
+    .event-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 1100px) {
+      .event-layout { grid-template-columns: 1fr; }
+      /* 窄屏：上下两行改为纵向堆叠，整页不再固定高度 */
+      #page-events.active, #page-custom.active { height: auto; }
+      #page-events.active > .event-layout, #page-custom.active > .event-layout,
+      #page-events.active > .bottom-split, #page-custom.active > .bottom-split { flex: 0 0 auto; }
+      #page-events.active .event-main, #page-custom.active .event-main,
+      #page-events.active .event-detail, #page-custom.active .event-detail { height: calc(50vh - 100px); }
+      #page-events.active .bottom-split > .card, #page-custom.active .bottom-split > .card { height: calc(50vh - 70px); }
+    }
+    /* 事件页卡片固定高度：列表与详情收到屏幕约 50% 位置，底部大模型分析不用再滚到底 */
+    .event-main { height: calc(50vh - 100px); min-height: 280px; }
+    .event-detail { height: calc(50vh - 100px); min-height: 280px; }
+    /* 底部一行：大模型分析（左 50%）+ 时间线（右 50%） */
+    .bottom-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+    .bottom-split > .card { height: calc(50vh - 70px); min-height: 240px; }
+    @media (max-width: 1100px) { .bottom-split { grid-template-columns: 1fr; } }
+    .event-merge { height: 300px; margin-top: 14px; }
+
+    /* 事件追踪 / 自定义事件：整页撑满剩余高度，上下两行始终 50:50，
+       高度取 .content-body 的 100%（吸顶 header 已把顶部空间让出去了） */
+    #page-events.active, #page-custom.active {
+      display: flex; flex-direction: column; gap: 14px;
+      height: 100%;
+    }
+    #page-events.active > .metrics, #page-custom.active > .metrics { margin-bottom: 0; flex: 0 0 auto; }
+    #page-events.active > .event-layout, #page-custom.active > .event-layout { flex: 1 1 0; min-height: 0; }
+    #page-events.active > .bottom-split, #page-custom.active > .bottom-split { flex: 1 1 0; min-height: 0; margin-top: 0; }
+    #page-events.active .event-main, #page-custom.active .event-main,
+    #page-events.active .event-detail, #page-custom.active .event-detail,
+    #page-events.active .bottom-split > .card, #page-custom.active .bottom-split > .card {
+      height: 100%; min-height: 0;
+    }
+    .event-row-item { cursor: pointer; }
+    .event-row-item:hover { background: #1a1a1d; }
+    /* 选中项：左侧 3px 主题绿竖线（用 inset 阴影，不占布局） */
+    .event-row-item.selected {
+      background: #232327;
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    /* 追踪跳转定位到的行：短暂高亮一下，避免用户不知道该看哪条 */
+    .event-row-item.flash-target { animation: target-flash 1.6s ease-out; }
+    @keyframes target-flash {
+      0% { background: rgba(74, 222, 128, 0.22); }
+      100% { background: transparent; }
+    }
+    /* 追踪时没找到对应事件：原因写在列表顶部（状态栏一闪而过容易被忽略） */
+    .empty.focus-miss { color: var(--warn); font-size: 12px; line-height: 1.6; }
+
+    .tl { border-left: 1px solid #333333; margin: 8px 0 0 6px; padding-left: 14px; }
+    .tl-item { position: relative; padding: 8px 0 14px; }
+    /* 节点圆点：实心 + 外发光，普通进展绿色、里程碑琥珀色 */
+    .tl-item::before {
+      content: ""; position: absolute; left: -19px; top: 12px; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.12), 0 0 10px rgba(74, 222, 128, 0.55);
+    }
+    .tl-item.milestone::before {
+      background: var(--warn);
+      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14), 0 0 10px rgba(251, 191, 36, 0.5);
+    }
+    .tl-meta { display: block; margin-bottom: 6px; color: var(--muted); font-size: 11px; }
+    /* 标题保持行内布局：编辑模式下的 × / ↺ 才能紧跟在标题右边，
+       不会被挤到下一行（那样会让整条时间线的行高一起跳） */
+    .tl-title { display: inline; color: var(--text); font-size: 13px; text-decoration: none; }
+    .tl-title:hover { color: var(--accent); text-decoration: underline; }
+    /* 时间线节点操作按钮：圆形 ×（删除）/ ↺（恢复），悬停才高亮 */
+    .tl-act {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 20px; height: 20px; padding: 0 6px; margin-left: 8px;
+      border-radius: 6px; font-size: 12px; line-height: 1; cursor: pointer;
+      user-select: none; color: #8a8a90; border: 1px solid transparent;
+      flex-shrink: 0; transition: color .12s ease, background .12s ease, border-color .12s ease;
+    }
+    .tl-act:hover { color: #f87171; background: rgba(248, 113, 113, .1); border-color: rgba(248, 113, 113, .35); }
+    .tl-act.restore { color: var(--accent); }
+    .tl-act.restore:hover { background: rgba(74, 222, 128, .1); border-color: rgba(74, 222, 128, .35); }
+
+    /* 大模型输出（逐行排版，与 origin 一致）
+       卡片头一行放标题 + 操作（分析 / 重新生成），滚动只发生在下面的 .llm-scroll 里，
+       不再让每个 .q-llm 块各自带滚动条 */
+    .event-llm .card-head.llm-head { align-items: center; flex-wrap: nowrap; gap: 10px; }
+    .event-llm .llm-actions { display: flex; align-items: center; gap: 10px; margin: 0; flex-wrap: nowrap; }
+    .event-llm .llm-actions .btn { padding: 3px 10px; font-size: 12px; }
+    .event-llm .llm-actions .checkbox-line { font-size: 12px; }
+    .event-llm .card-body { display: flex; flex-direction: column; overflow: hidden; }
+    /* 滚动条贴住卡片右边框：负 margin 把滚动容器推到 .card-body 的内边距区，
+       再用等量 padding 把文字位置保持原样（文字没动，只有滚动条挪到了边上） */
+    .llm-scroll {
+      flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+      margin-right: -12px;
+      padding-right: 12px;
+    }
+    .llm-slot { font-size: 13px; line-height: 1.6; color: var(--muted); }
+    /* 大模型分析框里的提示（暂无分析 / 正在生成）：横向居中，纵向落在框高 40% 处。
+       空态与生成中都没有滚动条，所以把「滚动条贴边」用的负 margin / 等量 padding 收掉，
+       否则横向中心会偏左 6px */
+    .llm-scroll:has(> .llm-slot.llm-center) {
+      position: relative;
+      margin-right: 0; padding-right: 0;
+    }
+    .llm-scroll > .llm-slot.llm-center {
+      position: absolute; left: 0; right: 0; top: 40%;
+      transform: translateY(-50%); text-align: center;
+    }
+    .q-llm {
+      background: rgba(74, 222, 128, 0.04);
+      border: 1px solid rgba(74, 222, 128, 0.14);
+      border-radius: 10px;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+      padding: 12px 14px;
+      margin: 4px 0 2px;
+    }
+    .q-llm-head { color: #f3f5f7; font-weight: 600; font-size: 13px; line-height: 1.55; margin-bottom: 1px; }
+    .q-llm-time {
+      color: #4ade80; font-size: 12px; letter-spacing: 0.03em;
+      font-variant-numeric: tabular-nums; margin: 9px 0 2px;
+    }
+    .q-llm-body { color: #cdcdd2; font-size: 13px; line-height: 1.65; }
+    .q-llm-focus {
+      color: #a7f3d0; font-size: 13px; line-height: 1.6;
+      margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(255, 255, 255, 0.1);
+    }
+    .btn {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 14px; font-size: 12px; cursor: pointer;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    .btn:hover { background: #26262a; }
+    .btn[disabled] { opacity: 0.5; cursor: default; }
+
+    /* 自绘悬浮提示（替代系统原生 title 提示框） */
+    #tooltip {
+      position: fixed; left: 0; top: 0; z-index: 999; max-width: 320px;
+      display: flex; align-items: center;
+      background: #232327; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 10px; font-size: 12px; line-height: 1.5;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+      pointer-events: none; opacity: 0; transform: translateY(2px);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+      --caret-x: 16px;
+    }
+    #tooltip.show { opacity: 1; transform: translateY(0); }
+    /* 指向元素的小箭头：外层描边 + 内层底色，两个三角形叠出 1px 边框 */
+    #tooltip::before, #tooltip::after {
+      content: ''; position: absolute; left: var(--caret-x);
+      transform: translateX(-50%); pointer-events: none;
+    }
+    #tooltip::before { width: 12px; height: 7px; background: #333338; }
+    #tooltip::after { width: 10px; height: 6px; background: #232327; }
+    #tooltip.below::before { top: -6px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+    #tooltip.below::after { top: -5px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+    #tooltip.above::before { bottom: -6px; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+    #tooltip.above::after { bottom: -5px; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+    /* 无小尾巴的提示（活跃日历格用，和 GitHub 一致） */
+    #tooltip.no-caret::before, #tooltip.no-caret::after { display: none; }
+    #tooltip.compact { padding: 5px 9px; font-size: 12px; line-height: 1.4; }
+    #tooltip > span { line-height: 1.25; }
+
+    /* 监控表 */
+    table.mon { width: 100%; border-collapse: collapse; font-size: 12px; }
+    /* 任务监控：上面那张表保持原来的自动布局（列宽随内容走，和以前一样）；
+       下面「失败任务」用固定布局，列宽由 JS 从上面量出来同步，所以两表逐列对齐。
+       错误信息列仍然自动换行，不裁字。 */
+    table.mon.mon-fixed { table-layout: fixed; }
+    table.mon.mon-fixed td.err { overflow: visible; text-overflow: clip; white-space: normal; }
+    /* 行高压缩：单元格上下内边距收到 5px */
+    table.mon th, table.mon td { text-align: left; padding: 5px 10px; border-bottom: 1px solid #1a1a1d; white-space: nowrap; }
+    table.mon th { color: #666666; font-weight: 500; position: sticky; top: 0; background: var(--panel); }
+    table.mon td.err { color: var(--danger); white-space: normal; max-width: 420px; }
+    /* 状态胶囊 Badge：成功绿底、失败红底 */
+    .status-pill {
+      display: inline-flex; align-items: center;
+      padding: 2px 8px; border-radius: 4px;   /* 微小标签：不用胶囊圆角 */
+      font-size: 12px; line-height: 1.3; white-space: nowrap;
+    }
+    .status-pill--ok { background: rgba(74, 222, 128, 0.1); color: #4ade80; }
+    .status-pill--fail { background: rgba(248, 113, 113, 0.1); color: #f87171; }
+
+    .page { display: none; }
+    .page.active { display: block; }
+    /* 设置页：内容比管理端少一行时，底部版权行也要贴在页面最底下 */
+    /* 设置页：撑满剩余高度；内容在 .settings-groups 里滚动，版权行固定在页面底部 */
+    #page-settings.active { display: block; }
+    #page-settings .settings-about { margin-top: auto; }
+    /* 在线时长榜：保留卡片框、不显示小标题；整页铺满，列表内部滚动 */
+    #page-rank.active {
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    #page-rank.active .rank-card { flex: 1 1 auto; min-height: 0; height: auto; }
+    /* 没有标题后，今日/本周放回左上角 */
+    #page-rank .rank-card .card-head { justify-content: flex-start; }
+    #page-rank.active .rank-card .card-body { overflow-y: auto; }
+    /* 吸顶 header 里的标题：与侧栏字号统一 */
+    .sticky-header .title { font-size: 17px; line-height: 24px; display: flex; align-items: center; }
+
+    /* ---- 弹窗（查相似事件） ---- */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
+      display: flex; align-items: center; justify-content: center;
+      z-index: 100; padding: 24px;
+    }
+    .modal {
+      background: var(--panel); border: 1px solid var(--panel-border);
+      border-radius: 12px; width: min(760px, 94vw); max-height: 82vh;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head { display: flex; align-items: baseline; gap: 12px; padding: 12px 16px 8px; }
+    .modal-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .modal-head .btn { margin-left: auto; }
+    .modal-body { padding: 0 16px 16px; overflow-y: auto; min-height: 0; }
+    .modal-body .rows { max-height: 36vh; overflow-y: auto; }
+    .modal-section { margin-top: 14px; }
+    .modal-section h3 {
+      margin: 0 0 6px; font-size: 12px; font-weight: 500; color: var(--muted);
+    }
+
+    /* 其他事件：搜索下拉 + 已选标签（与抽屉同一套暗色语言：无边框、圆角、柔和高亮） */
+    .pick-input-wrap { position: relative; }
+    .pick-input-wrap input {
+      width: 100%; box-sizing: border-box;
+      background: #232325; color: #f2f2f7;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+      padding: 0 12px; height: 32px; font-size: 13px; outline: none;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+    }
+    .pick-input-wrap input::placeholder { color: #6b6b70; }
+    .pick-input-wrap input:hover { border-color: rgba(255, 255, 255, 0.18); }
+    .pick-input-wrap input:focus {
+      border-color: var(--accent); background: #26262a;
+      box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.12);
+    }
+    .pick-dropdown {
+      position: absolute; left: 0; right: 0; top: calc(100% + 6px);
+      background: #232325; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.6);
+      max-height: 260px; overflow-y: auto; z-index: 60; padding: 6px;
+      animation: pickIn 0.14s ease;
+    }
+    @keyframes pickIn {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .pick-row {
+      display: flex; flex-direction: column; gap: 1px;
+      padding: 8px 12px; border-radius: 6px; cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .pick-row:hover { background: rgba(255, 255, 255, 0.06); }
+    .pick-row .row-title { display: block; font-size: 13px; color: #f2f2f7; }
+    .pick-row .row-meta { margin-top: 2px; color: #8e8e93; font-size: 11px; }
+    .pick-dropdown .empty { padding: 12px; text-align: center; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 4px;
+      /* 灰色标签：和抽屉里的普通按钮同一套配色（原来是绿色药丸） */
+      background: rgba(255, 255, 255, 0.06); color: #e5e5ea;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 4px; padding: 3px 4px 3px 10px; font-size: 12px;
+      max-width: 100%; transition: border-color 0.12s ease;
+    }
+    .chip:hover { border-color: rgba(255, 255, 255, 0.22); }
+    .chip-del {
+      cursor: pointer; color: #9a9aa0; font-size: 13px; line-height: 1;
+      padding: 0 4px; border-radius: 6px;
+    }
+    .chip-del:hover { color: #f87171; }
+
+    /* 合并时间线编辑：逐节点删除/恢复 */
+    /* 编辑阶段铺满抽屉：时间线吃掉剩余高度（原来钉死在 32vh，下面空着一大片） */
+    #similar-edit {
+      display: flex; flex-direction: column; gap: 12px;
+      flex: 1 1 auto; min-height: 0;
+    }
+    #merged-timeline { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+    /* 「其他事件」：搜索框 + 合并按钮同一行（搜索框自适应，按钮不收缩） */
+    .manual-row { display: flex; align-items: center; gap: 8px; }
+    .manual-row .pick-input-wrap { flex: 1 1 auto; min-width: 0; }
+    .manual-row #merge-btn { flex: 0 0 auto; }
+    /* 「追加到」：标签单独一行，下面「下拉 + 追加」与上方「搜索框 + 合并」同构 */
+    .merge-field { display: flex; flex-direction: column; gap: 6px; }
+    .merge-append { display: flex; align-items: center; gap: 8px; }
+    .merge-append .dd { flex: 1 1 auto; min-width: 0; }
+    .merge-append .dd-trigger { width: 100%; }
+    /* 标题过长时省略号收尾，不撑破 400px 抽屉 */
+    .merge-append .dd-label {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .merge-append .btn { flex: 0 0 auto; }
+    .tl-item.deleted { opacity: 0.45; }
+    .tl-item.deleted .tl-title { text-decoration: line-through; }
+
+    /* 顶栏页面按钮（事件/自定义/监控共用） */
+    .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+    .toolbar input[type="text"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .toolbar input[type="text"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .toolbar input[type="password"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; outline: none;
+      flex: 1; min-width: 220px; transition: border-color 0.15s ease;
+    }
+    .toolbar input[type="password"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    /* 免责声明：首次启动居中弹一次；设置页底部留了常驻入口 */
+    .notice-mask {
+      position: fixed; inset: 0; z-index: 400;
+      background: rgba(0, 0, 0, 0.6);
+      opacity: 0; transition: opacity 0.18s ease;
+    }
+    .notice-mask.open { opacity: 1; }
+    .notice-mask[hidden] { display: none; }
+    .notice-modal {
+      position: fixed; z-index: 401; left: 50%; top: 50%;
+      width: min(560px, 92vw); max-height: min(72vh, 640px);
+      display: flex; flex-direction: column;
+      background: #1a1a1c; border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      opacity: 0; transform: translate(-50%, -48%);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    .notice-modal.open { opacity: 1; transform: translate(-50%, -50%); }
+    .notice-modal[hidden] { display: none; }
+    .notice-head { padding: 18px 20px 12px; border-bottom: 0; }
+    /* 版本过旧弹窗：压在免责声明之上（z-index 400/401），两者可以同时出现 */
+    .outdated-mask { z-index: 500; }
+    .outdated-modal { z-index: 501; }
+    /* 服务器繁忙弹窗：同一套样式，层级再高一档，避免和版本过旧叠在一起互相挡 */
+    .busy-mask { z-index: 510; }
+    .busy-modal { z-index: 511; }
+    .busy-modal .notice-body p { margin: 0 0 8px; }
+    .busy-modal .notice-body p:last-child { margin-bottom: 0; }
+    .outdated-modal .notice-body p { margin: 0 0 8px; }
+    /* 更新完成弹窗 */
+    .update-mask { z-index: 520; }
+    .update-modal { z-index: 521; }
+    .update-version { font-size: 12px; color: var(--num-dim); margin-bottom: 8px; }
+
+    .update-notes { white-space: pre-wrap; font-size: 13px; line-height: 1.7; color: #cfcfd6; }
+    .outdated-modal .notice-body p:last-child { margin-bottom: 0; }
+    .notice-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+    .notice-body {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px;
+      color: #cfcfd6; font-size: 13px; line-height: 1.75;
+    }
+    .notice-body p { margin: 0 0 10px; }
+    .notice-body p:last-child { margin-bottom: 0; }
+    .notice-foot {
+      display: flex; gap: 10px; justify-content: flex-end;
+      padding: 14px 20px; border-top: 0;
+    }
+    /* 「我已知晓」按普通按钮样式走（不做浅色实心高亮） */
+    .notice-foot .notice-ok {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e5e5ea;
+    }
+    .notice-foot .notice-ok:hover {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #ffffff;
+    }
+    /* 我要留言弹窗：输入框 + 一行提示 */
+    .msg-text {
+      width: 100%; min-height: 140px; resize: vertical;
+      padding: 10px 12px; background: #1e1e21; color: var(--text);
+      border: 1px solid #333338; border-radius: 8px;
+      font-size: 13px; font-family: inherit; line-height: 1.6; outline: none;
+    }
+    .msg-text:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15); }
+    /* 全服广播：内容和留言同一套输入框，只是不用那么高 */
+    .msg-hint { margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--muted); min-height: 16px; }
+    .msg-hint.err { color: var(--num-dim); }
+    /* 称号说明弹窗：一行一个称号（名称 / 所需时长 / 权限） */
+    /* 称号说明弹窗：去掉上下分隔线后重新拉开层次（标题 / 列表 / 底部按钮） */
+    #titles-modal .notice-head { padding-bottom: 6px; }
+    #titles-modal .notice-body { padding-top: 12px; padding-bottom: 8px; }
+    #titles-modal .notice-foot { padding-top: 8px; }
+    .titles-list { display: flex; flex-direction: column; gap: 12px; }
+    .title-item { padding: 1px 0; }
+    .title-item { display: flex; align-items: baseline; gap: 12px; }
+    .title-name { min-width: 96px; font-weight: 600; color: var(--text); }
+    .title-need { min-width: 52px; font-size: 12px; color: var(--num-dim); font-variant-numeric: tabular-nums; }
+    .title-desc { font-size: 12px; color: #cfcfd6; }
+    .titles-note { margin-top: 12px; font-size: 11px; color: var(--num-dim); }
+
+    /* 设置页：分组列表布局（分组标题 + 一张卡里多行设置项） */
+    .settings-groups {
+      display: flex; flex-direction: column; gap: 22px;
+      max-width: none; align-items: stretch;
+    }
+    .settings-group { display: flex; flex-direction: column; }
+    /* 组内没有可见的行/卡时整组隐藏（锁定态 / 非管理员） */
+    /* 卡片型分组：直接子卡被隐藏（如授权申请卡）就整组隐藏 */
+    .settings-group:has(> .card[hidden]) { display: none; }
+    /* 列表型分组：所有行都被隐藏就整组隐藏 */
+    .settings-group:not(:has(> .card)):not(:has(.settings-item:not([hidden]))) { display: none; }
+    .settings-group-title {
+      margin: 0 2px 10px; font-size: 12px; font-weight: 500;
+      color: #8a8a90; letter-spacing: 0.02em;
+    }
+    /* 列表卡：行与行之间一条细线，卡片本身不留内边距 */
+    .settings-list {
+      background: #1c1c1e; border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px; overflow: hidden;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+      height: auto;          /* 覆盖 .card 的 420px 固定高度，否则列表卡底下会空一大块 */
+    }
+    .settings-item {
+      display: flex; align-items: center; gap: 16px;
+      min-height: 46px; padding: 0 18px;
+    }
+    .settings-item + .settings-item { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+    .settings-item[hidden] { display: none; }
+    .settings-item-label { flex: 0 0 140px; font-size: 13px; color: #9a9aa0; }
+    .settings-item-control {
+      flex: 1 1 auto; min-width: 0;
+      display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    }
+    .settings-item-control > input,
+    .settings-item-control > .settings-select { flex: 1 1 auto; min-width: 0; }
+    /* 行内下拉不拉伸：固定 132px 靠右，避免「关闭」这类短选项撑满整行 */
+    .settings-item-control > .settings-select { flex: 0 0 132px; }
+    .settings-item-control > .settings-select .dd-trigger { width: 100%; }
+    .settings-item-control > input { height: 30px; }
+    /* SSH 主机：短一点，不铺满整行 */
+    .settings-item-control > input#ssh-host { flex: 0 0 220px; }
+    /* 授权申请：名称 / 申请原因两个输入框同宽，左右边缘都对齐 */
+    #card-apply .settings-item-control > input#apply-name { flex: 0 0 300px; }
+    #card-apply .settings-item-control > input#apply-reason { flex: 0 0 300px; }
+    /* 行内操作按钮：小胶囊，固定 64px 宽，所有行右边缘对齐 */
+    .settings-item .settings-btn {
+      flex: 0 0 64px; height: 26px; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px; color: var(--text); font-size: 12px; line-height: 1;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .settings-item .settings-btn:hover {
+      background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.16);
+    }
+    .settings-item .settings-btn:disabled { opacity: 0.45; cursor: default; }
+    /* 整行可点的条目（我要留言 / 免责声明）：悬停高亮 + 右侧箭头 */
+    .settings-item-link { cursor: pointer; }
+    .settings-item-link:hover { background: rgba(255, 255, 255, 0.03); }
+    .settings-item-link .settings-item-label { flex: 1 1 auto; }
+    .settings-item-chevron { color: #6f6f75; font-size: 15px; line-height: 1; margin-right: 2px; }
+    /* 列表行里的可编辑输入框（如 SSH 主机）：和卡片里的输入框同一套外观 */
+    .settings-item-control > input[type="text"]:not(.item-input),
+    .settings-item-control > input[type="password"]:not(.item-input) {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 0 10px; font-size: 13px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .settings-item-control > input[type="text"]:not(.item-input):focus,
+    .settings-item-control > input[type="password"]:not(.item-input):focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .settings-btn { height: 26px; padding: 0 10px; font-size: 12px; flex: 0 0 auto; }
+    /* 设置页：表单卡片（授权申请 / 终端档案 / 活跃日历） */
+    .settings-card {
+      height: auto; max-width: none;
+      background: #1c1c1e; border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px; padding: 18px;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+    }
+    .settings-group > .settings-card + .settings-card { margin-top: 10px; }
+    .settings-card .card-head { padding: 0 0 12px; }
+    .settings-card .card-body { padding: 0; overflow: visible; }
+    .settings-card > .side-label { margin: 0 0 10px; }
+    /* 未授权时的「申请授权」卡片：名称 / 申请原因 是两组字段，
+       组与组之间要留一档间距，否则上一组的输入框会和下一组的标题贴在一起 */
+    #card-apply .side-label { margin: 14px 0 8px; }
+    #card-apply #restricted-title { margin: 0 0 8px; }
+    /* 表单行：标签 + 一行控件（只在卡片内部使用） */
+    .settings-row { display: flex; align-items: center; gap: 8px; max-width: 430px; }
+    .settings-row > input,
+    .settings-row > .settings-select { flex: 1 1 auto; min-width: 0; }
+    .settings-row > .btn { flex: 0 0 auto; min-width: 64px; padding: 0 12px; }
+    /* 自绘下拉的触发器和输入框保持完全一致的 30px 高 */
+    .settings-row .dd-trigger,
+    .settings-item .dd-trigger { height: 30px; padding: 0 10px; }
+    /* 勿扰期间锁定的下拉：灰掉且点不开 */
+    .dd.dd-locked { opacity: 0.5; pointer-events: none; }
+    /* 未授权时的「申请授权」卡片：名称 / 申请原因 两组字段留一档间距 */
+    #card-apply .side-label { margin: 12px 0 8px; }
+    #card-apply #restricted-title { margin: 0 0 8px; }
+    /* 设备名称 / 设备码 / API Key：只读展示，值靠右；点上去不选中、不出亮边 */
+    .settings-item .item-input {
+      font-size: 13px; color: var(--num);
+      background: transparent; border: 0; padding: 0; height: 30px;
+      text-align: right; cursor: default;
+      outline: none; box-shadow: none; user-select: none;
+    }
+    .settings-item .item-input:focus,
+    .settings-item .item-input:focus-visible { outline: none; box-shadow: none; border: 0; }
+    /* 纯文本展示的值（授权期限、版本号等） */
+    .settings-item .item-value { color: var(--num); font-size: 13px; font-variant-numeric: tabular-nums; }
+    /* 关于分组里的 QQ 群号：只读展示、点一下就是复制 */
+    .settings-item .about-text {
+      width: 9ch; height: 30px; padding: 0; border: 0; background: transparent;
+      color: var(--num); font-size: 13px; text-align: right; cursor: pointer;
+      font-variant-numeric: tabular-nums; user-select: none; outline: none; box-shadow: none;
+    }
+    .settings-item .about-text:hover { color: var(--text); }
+    .settings-hint { margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .settings-hint.settings-hint-inline { margin: 0; padding: 10px 18px 12px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+    .settings-hint.settings-hint-inline[hidden] { display: none; }
+    /* 勿扰模式：自定义时长的小输入框 */
+    .settings-item input[type="number"].dnd-hours {
+      flex: 0 0 76px; width: 76px; height: 30px;
+      padding: 0 8px; text-align: center;
+      background: #1e1e21; color: var(--text);
+      border: 1px solid #333338; border-radius: 6px;
+      font-size: 13px; font-family: inherit; outline: none;
+      font-variant-numeric: tabular-nums;
+      transition: border-color 0.15s ease;
+      -moz-appearance: textfield;
+    }
+    .settings-item input[type="number"].dnd-hours::-webkit-outer-spin-button,
+    .settings-item input[type="number"].dnd-hours::-webkit-inner-spin-button {
+      -webkit-appearance: none; margin: 0;
+    }
+    .settings-item input[type="number"].dnd-hours:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .settings-item input[type="number"].dnd-hours[hidden] { display: none !important; }
+    /* 卡片里的输入框与按钮同高、垂直居中 */
+    .settings-card input[type="text"], .settings-card input[type="password"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 0 10px; height: 30px; font-size: 13px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .settings-card input[type="text"]:focus, .settings-card input[type="password"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .settings-card .btn {
+      height: 30px; padding: 0 12px;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .settings-card .toolbar { align-items: center; margin-bottom: 0; }
+    /* 开发者选项（默认折叠，点击展开） */
+    .dev-options { margin-top: 14px; max-width: 680px; }
+    .dev-options summary {
+      cursor: pointer; font-size: 12px; color: var(--muted);
+      padding: 6px 10px; border-radius: 6px; user-select: none; list-style: none;
+    }
+    .dev-options summary::-webkit-details-marker { display: none; }
+    .dev-options summary::before { content: '▸ '; }
+    .dev-options[open] summary::before { content: '▾ '; }
+    .dev-options summary:hover { color: var(--text); background: #1a1a1d; }
+    .dev-options .dev-body {
+      margin-top: 8px; padding: 20px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 10px; background: #1c1c1e;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+    }
+    .dev-options input[type="text"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .dev-options input[type="text"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .dev-options input[type="text"]::placeholder { color: #6f6f75; }
+    .toolbar select { flex-shrink: 0; }
+    .toolbar input[type="date"], .toolbar input[type="time"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none;
+    }
+    .toolbar input[type="date"]:focus, .toolbar input[type="time"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    /* 列表搜索框（事件列表 / 自定义事件列表卡片头）：扁平化，无边框，浅色底 */
+    .search-input {
+      background: rgba(255, 255, 255, 0.05); color: var(--text); border: none;
+      border-radius: 6px; padding: 5px 10px; font-size: 12px; outline: none;
+      width: 180px; transition: background-color 0.18s ease, box-shadow 0.18s ease;
+    }
+    .search-input::placeholder { color: #6f6f75; }
+    .search-input:hover { background: rgba(255, 255, 255, 0.08); }
+    .search-input:focus { background: rgba(255, 255, 255, 0.1); box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.14); }
+
+    /* ===== 时间线编辑抽屉（右侧滑出，独立于主界面，图表/时间线卡片不受影响） ===== */
+    .drawer-mask {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(0, 0, 0, 0.45);
+      opacity: 0; transition: opacity 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .drawer-mask[hidden] { display: none; }
+    .drawer-mask.open { opacity: 1; }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; z-index: 201;
+      width: 400px; max-width: 92vw;
+      display: flex; flex-direction: column;
+      background: #1a1a1a;
+      border-left: 1px solid rgba(255, 255, 255, 0.08);
+      border-top-left-radius: 14px; border-bottom-left-radius: 14px;
+      /* 阴影只画在展开态：抽屉关闭时还在 translateX(100%) 位置，
+         但阴影照样会投到可见区域，在页面右边压出一道发黑渐变 */
+      box-shadow: none;
+      overflow: hidden;
+      transform: translateX(100%);
+      transition: transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+      will-change: transform;
+    }
+    .drawer.open {
+      transform: translateX(0);
+      box-shadow: -18px 0 48px rgba(0, 0, 0, 0.45);
+    }
+    .drawer-field { display: flex; flex-direction: column; }
+    .drawer-field .side-label { margin: 0 0 8px; }
+    .drawer-field input,
+    .drawer-rows input {
+      height: 30px; padding: 0 8px; font-size: 12px; outline: none;
+      background: #232325; color: #f2f2f7;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+      transition: border-color 0.14s ease;
+    }
+    .drawer-field input:focus, .drawer-rows input:focus { border-color: var(--accent); }
+    .drawer-rows { display: flex; flex-direction: column; gap: 12px; }
+    .drawer-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .drawer-head h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+    .drawer-body {
+      flex: 1; min-height: 0; overflow-y: auto;
+      padding: 16px 20px; display: flex; flex-direction: column; gap: 12px;
+    }
+    /* 抽屉里的普通按钮统一成中性灰（原来是偏蓝的 #1e1e21） */
+    .drawer .btn {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e5e5ea;
+      border-radius: 6px;
+    }
+    .drawer .btn:hover:not([disabled]) {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #ffffff;
+    }
+    .drawer .btn[disabled] { opacity: 0.45; cursor: default; }
+    .drawer-foot {
+      display: flex; gap: 10px; justify-content: flex-end;
+      padding: 16px 20px; background: #1a1a1a;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    /* 底部按钮：取消和保存完全同一套样式（同一个底/边框/文字/字重），不区分主次 */
+    .drawer-foot .btn {
+      height: 32px; padding: 0 18px; border-radius: 6px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 13px; font-weight: 500;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e5e5ea;
+      box-shadow: none;
+    }
+    .drawer-foot .btn:hover:not([disabled]) {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #ffffff;
+    }
+    .drawer-foot .btn:active:not([disabled]) { background: rgba(255, 255, 255, 0.14); }
+    /* 抽屉里的单个节点草稿 */
+    .draft-row {
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 12px; border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .draft-row .draft-head { display: flex; align-items: center; gap: 8px; }
+    .draft-row input {
+      height: 30px; padding: 0 8px; font-size: 12px; outline: none;
+      background: #232325; color: #f2f2f7;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+      transition: border-color 0.14s ease;
+    }
+    .draft-row input:focus { border-color: var(--accent); }
+    .draft-row .draft-title { flex: 1; min-width: 0; }
+    .draft-row .draft-line { display: flex; gap: 8px; }
+    .draft-row .draft-line input { flex: 1; min-width: 0; }
+    /* 抽屉里的时间选择器：只读输入 + 日历/时分下拉。
+       底色比卡片更亮一档、描边更清楚，并在右侧挂一个日历图标，
+       否则在 #1a1a1a 的抽屉里看起来像「只有数字、框是透明的」 */
+    .draft-dt { flex: 1; min-width: 0; }
+    .draft-dt .dd-value {
+      width: 100%; height: 30px; padding: 0 26px 0 8px; font-size: 12px;
+      background-color: #303033;
+      background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='16' rx='2'/%3E%3Cpath d='M8 3v4M16 3v4M3 11h18'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 8px center;
+      color: #f2f2f7;
+      border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 6px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+    }
+    .draft-dt .dd-value:hover { border-color: rgba(255, 255, 255, 0.3); background-color: #35353a; }
+    .draft-dt .dd-value.open, .draft-dt .dd-value:focus {
+      border-color: var(--accent); background-color: #35353a;
+      box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.14);
+    }
+    .draft-dt .dd-value:disabled {
+      opacity: 0.7; cursor: default; background-color: #2a2a2d;
+    }
+    /* 面板挂到 body 上，层级必须高于抽屉遮罩(200)/抽屉(201)，否则会被盖住点不到。
+       日历 + 时分 + 底部动作比普通下拉高，这里放开 dd-menu 的 240px 上限 */
+    .dd-datetime {
+      width: 268px; right: auto; padding: 10px; z-index: 320;
+      max-height: calc(100vh - 32px);
+    }
+    .dd-datetime.open { display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+    .dd-dt-time { display: flex; gap: 8px; height: 132px; }
+    .dd-dt-time .dd-time-col { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+    .dd-datetime .dd-cal-foot { justify-content: space-between; }
+    .dd-datetime .dd-cal-foot span[data-act="ok"] { color: var(--accent); font-weight: 600; }
+    /* 已删除的节点：置灰 + 标题划线，仍可编辑、可恢复 */
+    .draft-row--deleted { opacity: 0.5; }
+    .draft-row--deleted .draft-title { text-decoration: line-through; }
+    /* 系统自动生成的节点：只读，鼠标指针也提示不可编辑 */
+    .draft-row--locked input { cursor: default; color: #b9b9bd; }
+    .draft-row--locked input:focus { border-color: rgba(255, 255, 255, 0.08); }
+    .draft-tag {
+      flex: 0 0 auto; font-size: 10px; line-height: 1; padding: 3px 6px;
+      color: #8e8e93; border-radius: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .draft-del {
+      flex: 0 0 auto; width: 28px; height: 28px; cursor: pointer;
+      background: none; color: #888888; border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+    .draft-del:hover { color: #f87171; background: rgba(248, 113, 113, 0.1); border-color: rgba(248, 113, 113, 0.4); }
+    .drawer-add { align-self: flex-start; height: 30px; padding: 0 12px; font-size: 12px; }
+    /* 行列表末尾的「添加节点」+「删除事件」并排 */
+    .drawer-rows-actions { display: flex; align-items: center; gap: 8px; }
+    .drawer-rows-actions .btn { height: 30px; padding: 0 12px; font-size: 12px; display: inline-flex; align-items: center; }
+    .drawer-rows-actions .drawer-danger {
+      background: rgba(248, 113, 113, 0.08);
+      border-color: rgba(248, 113, 113, 0.32);
+      color: #f87171;
+    }
+    .drawer-rows-actions .drawer-danger:hover {
+      background: rgba(248, 113, 113, 0.16);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: #ff8f8f;
+    }
+
+    /* 溯源水印：铺满整个窗口的斜排浅字，内容是「本机设备码 + 当天日期」。
+       防不住手机拍屏（物理层面挡不住），但任何一张外流图片都能凭它定位到具体设备。
+       层级压在所有内容之上、免责声明弹窗之下；不吃鼠标事件。 */
+    #watermark {
+      position: fixed; inset: 0; z-index: 300;
+      pointer-events: none;
+      -webkit-user-select: none; user-select: none;
+      background-repeat: repeat;
+    }
+
+    /* ================= 授权管理（管理员 + SSH 模式） ================= */
+    /* 框子和「任务监控」完全一致：同一个 .card / .card-head / .card-body，
+       只是这里只有一张卡片，让它铺满整个内容区，行多了在表格里滚 */
+    #page-admins.active, #page-monitor.active { display: flex; flex-direction: column; min-height: 0; }
+    #page-monitor.active > .metrics { flex: 0 0 auto; }
+    /* 两张页面的卡片都改由 flex 分配高度，不再用固定高度 */
+    .card.admin-card, .card.monitor-table { flex: 1 1 auto; height: auto; min-height: 0; }
+    .card.admin-card { overflow: hidden; }
+    /* 头部就是 .card-head：标题用 h2（14px/600，和「最近 60 次采集」同款），
+       开关和按钮跟在后面一行排开，窄窗口自动换行 */
+    .card-head.admin-head { align-items: center; justify-content: flex-start; }
+    .card-head.admin-head h2 { flex: 0 0 auto; }
+    .admin-head > .btn, .admin-head .admin-switch { margin-left: 0; }
+    .admin-head > #admin-apply-open { margin-left: auto; }
+    .admin-switch {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; color: var(--muted); cursor: pointer;
+      -webkit-user-select: none; user-select: none;
+    }
+    .admin-switch input { width: 13px; height: 13px; accent-color: var(--accent); cursor: pointer; }
+    .admin-count {
+      font-size: 11px; color: var(--num-dim);
+      background: rgba(255, 255, 255, 0.06); border-radius: 4px; padding: 1px 7px;
+    }
+    /* 表区就是 .card-body：吃掉卡片剩余高度并自己滚，行数多少都不撑破布局 */
+    .card-body.admin-table-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 12px 12px; }
+    table.admin-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    /* 只有前两列（名称 / 设备码）钉住宽度，其余列（身份、剩余期限、在线、状态、操作）
+       全部按内容自适应，所以状态标签和操作按钮永远挨着排，不会中间留一大块空。 */
+    table.admin-table th:nth-child(1) { width: 110px; }
+    table.admin-table th:nth-child(2) { width: 150px; }
+    /* 请求日志抽屉里那张表不钉宽度：五列（时间/方法/接口/状态/耗时）全部按内容自适应 */
+    .drawer-wide table.admin-log-table th:first-child,
+    .drawer-wide table.admin-log-table th:nth-child(2) { width: auto; }
+    /* 名称过长：单元格内这层 div 负责省略号（自动布局下给 td 设 max-width 不可靠） */
+    .admin-cell-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* 管理员备注：名称下面一行小字 */
+    .admin-cell-note {
+      max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      margin-top: 2px; font-size: 11px; color: var(--num-dim);
+    }
+
+    /* 设备码列：太长就省略号（完整码见「管理」抽屉），悬停可看全 */
+    .admin-cell-code { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* 状态列：状态标签 + 不活跃标签并排，间距固定（td 本身保持普通单元格） */
+    .admin-tag-row { display: flex; align-items: center; gap: 6px; }
+    .admin-tag-row .admin-tag { flex: 0 0 auto; }
+    /* 版本列的标签固定宽度 + 文字居中：没有版本号时显示「—」，和有版本号的看着一样宽 */
+    .admin-tag.admin-version-tag {
+      display: inline-flex; justify-content: center;
+      min-width: 44px; padding-left: 0; padding-right: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    /* 表头吸顶：拖动滚动条时列名一直在（只限卡片里的表格，抽屉里的那张不吸） */
+    .admin-table-wrap table.admin-table thead th {
+      position: sticky; top: 0; z-index: 1;
+      background: var(--panel);
+    }
+    table.admin-table th, table.admin-table td {
+      text-align: left; padding: 6px 10px; border-bottom: 1px solid #1a1a1d; white-space: nowrap;
+    }
+    table.admin-table th { color: #666666; font-weight: 500; }
+    table.admin-table td.code { font-size: 11px; color: var(--num-dim); }
+    table.admin-table td.empty { color: var(--muted); padding: 18px 10px; text-align: center; }
+    .admin-tag {
+      display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 4px;
+      font-size: 11px; border: 1px solid transparent;
+    }
+    .admin-tag.admin { color: #fbbf24; border-color: rgba(251, 191, 36, 0.32); background: rgba(251, 191, 36, 0.1); }
+    .admin-tag.member { color: #8a8a90; border-color: rgba(255, 255, 255, 0.12); }
+    .admin-tag.on { color: #4ade80; border-color: rgba(74, 222, 128, 0.3); background: rgba(74, 222, 128, 0.1); }
+    .admin-tag.off { color: #6b6b70; border-color: rgba(255, 255, 255, 0.1); }
+    .admin-tag.warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.08); }
+    .admin-tag.bad { color: #f87171; border-color: rgba(248, 113, 113, 0.3); background: rgba(248, 113, 113, 0.08); }
+    .admin-btn-sm {
+      height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; flex: 0 0 auto;
+    }
+    /* 操作列：「管理」「日志」两个按钮之间留出间距（不靠空格子撑） */
+        /* 操作列 / 状态列：间距用「单元格内部的一层 flex」实现。
+       不能把 td 本身设成 flex——那会打乱表格单元格的行高与垂直对齐（行距看着就不对）。 */
+    .admin-ops-row { display: flex; align-items: center; gap: 10px; }
+    .admin-ops-row .btn { flex: 0 0 auto; }
+    /* 设备表：固定表格布局 —— 前两列（名称 / 设备码）和最后一列（操作）定宽
+       （操作列 168px：三个按钮「管理 / 日志 / 推送」+ 间距 + 内边距），
+       中间四列（身份 / 剩余期限 / 在线 / 状态）自动等分剩余宽度，
+       所以中间这几列是等距的，不会因为某个单元格内容长短而宽窄不一。 */
+    /* 9 列紧凑排布，总宽控制在表区 990px 内，不需要横向滚动 */
+    .admin-table-wrap table.admin-table { table-layout: fixed; }
+    .admin-table-wrap table.admin-table th:last-child { width: 168px; white-space: nowrap; }
+    .admin-table-wrap table.admin-table th:nth-child(4),
+    .admin-table-wrap table.admin-table th:nth-child(5),
+    .admin-table-wrap table.admin-table th:nth-child(6),
+    .admin-table-wrap table.admin-table th:nth-child(7),
+    .admin-table-wrap table.admin-table th:nth-child(8) { width: 88px; }
+    .admin-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    /* 表格里的小控件（身份下拉 / 天数）与表单里的一套视觉：同高、同圆角、同描边 */
+    table.admin-table select,
+    table.admin-table input[type="number"] {
+      height: 24px; padding: 0 6px; font-size: 11px; min-width: 0;
+      background-color: #141416; color: var(--text);
+      border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 6px;
+      outline: none;
+    }
+    table.admin-table select { padding-right: 22px; background-position: right 6px center; }
+    table.admin-table select:hover,
+    table.admin-table input[type="number"]:hover { border-color: rgba(255, 255, 255, 0.2); }
+    table.admin-table select:focus,
+    table.admin-table input[type="number"]:focus { border-color: var(--accent); }
+    /* 表单里的下拉：和输入框完全同高，箭头位置统一 */
+    .admin-form select { padding-right: 26px; background-position: right 8px center; }
+    .admin-form input::placeholder, .admin-form input::-webkit-input-placeholder { color: #5a5a60; }
+    /* 授权管理里的输入框/下拉与「设置选项」那套完全一致（#1e1e21 + #333338 + 32px） */
+    .admin-form input[type="text"], .admin-form input[type="number"] {
+      height: 32px; padding: 0 10px; font-size: 13px; min-width: 0;
+      background: #1e1e21; color: var(--text);
+      border: 1px solid #333338; border-radius: 6px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .admin-form input[type="text"]:focus, .admin-form input[type="number"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .admin-form .dd { flex: 0 0 auto; min-width: 112px; }
+    .admin-form .dd-trigger { height: 32px; padding: 0 10px; font-size: 13px; }
+    .admin-form input#admin-add-name { width: 150px; }
+    .admin-form input#admin-add-code { width: 300px; }
+    .admin-form input#admin-add-days { width: 120px; }
+    /* 授权管理头部的两个入口按钮（打开右侧抽屉）：和「刷新」同一档视觉 */
+    .admin-head > #admin-apply-open { margin-left: auto; }
+    .admin-entry { display: inline-flex; align-items: center; gap: 6px; }
+    .admin-entry .admin-count { padding: 0 5px; line-height: 15px; }
+    /* 待审批申请：每条一张小卡片，字段一行一个，底部两个按钮 */
+    .drawer-body.drawer-body-flush { padding: 0; gap: 0; }
+    .admin-app-list { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; }
+    .admin-app {
+      display: flex; flex-direction: column; gap: 6px;
+      padding: 10px 12px; border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      background: rgba(255, 255, 255, 0.02);
+    }
+    .admin-app-line { display: flex; align-items: baseline; gap: 10px; font-size: 12px; }
+    .admin-app-label { flex: 0 0 56px; color: #666666; }
+    .admin-app-value { flex: 1 1 auto; min-width: 0; color: var(--text); word-break: break-all; }
+    .admin-app-value.code { font-size: 11px; color: var(--num-dim); }
+    .admin-app-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+    .admin-app-empty { padding: 20px 14px; text-align: center; color: var(--muted); font-size: 12px; }
+    /* 请求日志抽屉：表头信息一行 + 可滚动的记录表 */
+    .admin-log-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 14px 6px;
+    }
+    .admin-log-code { font-size: 11px; color: var(--num-dim); word-break: break-all; }
+    .admin-log-hint { font-size: 11px; color: #5a5a60; flex: 0 0 auto; }
+    /* 设备码并进大标题右侧：小字、弱化，不抢标题视线 */
+    #admin-log-drawer .drawer-head .admin-log-code {
+      font-size: 11px; color: #5a5a60; word-break: break-all;
+      text-align: right; max-width: 60%;
+    }
+    /* 每栏表头右侧显示自己的条数（具体样式在下面 .admin-log-count 里） */
+    /* 日志抽屉：上下两栏（前台 / 后台），各自独立滚动 */
+    .admin-log-split {
+      flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+      gap: 10px; padding: 12px 14px; overflow: hidden;
+    }
+    .admin-log-section {
+      flex: 1 1 50%; min-height: 120px; display: flex; flex-direction: column;
+      border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px;
+      overflow: hidden;
+      position: relative;                 /* 给右侧补色条做定位基准 */
+    }
+    /* 表头铺满：滚动条占着右侧 4px（轨道透明、滑块平时隐形），吸顶表头的背景铺不到那儿，
+       标题栏右边就会露一条缝。在分栏顶右角贴一条同色细条补上，
+       只补标题栏那一行的高度，下面滚动条区域不受影响。 */
+    .admin-log-section::after {
+      content: ''; position: absolute; top: 0; right: 0;
+      width: 4px; height: 31px;           /* 31px = 表头行高（实测：12px 内边距 + 17px 行高 + 1px 边框 + 1px 底边线） */
+      background-color: #1a1a1a;
+      background-image: linear-gradient(rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.03));
+      box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .admin-log-section-count { font-size: 11px; color: #5a5a60; font-variant-numeric: tabular-nums; }
+    .admin-log-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+    /* 表头：吸顶 + 实心。颜色沿用原来的「3% 白叠加在抽屉底色上」的灰，
+       只是把它做成不透明（透明的话滚动时行会透上来）。 */
+    .admin-log-section .admin-log-table thead th {
+      position: sticky; top: 0; z-index: 1;
+      background-color: #1a1a1a;
+      background-image: linear-gradient(rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.03));
+      box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+    }
+    /* 条数做成数字框，放在「前台记录」标题行最右端 */
+    .admin-log-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 31px; padding: 0 10px; font-size: 12px; color: #666666;
+      background-color: #1a1a1a;
+      background-image: linear-gradient(rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.03));
+      box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+      flex: 0 0 auto;
+    }
+    .admin-log-count {
+      font-size: 11px; font-weight: 400; color: var(--num-dim);
+      background: rgba(255, 255, 255, 0.06); border-radius: 4px; padding: 1px 7px;
+      line-height: 15px; font-variant-numeric: tabular-nums;
+    }
+    .admin-log-section table.admin-log-table { width: 100%; }
+    /* 通知推送：收件人列表 + 历史条目 + 编辑器（抽屉内左右统一留 14px） */
+    #admin-notice-list { padding: 2px 14px 12px; }
+    #admin-notice-editor {
+      display: flex; flex-direction: column; gap: 6px;
+      padding: 2px 14px 14px;
+    }
+    #admin-notice-editor[hidden] { display: none; }
+    #admin-notice-editor .side-label { margin: 10px 0 2px; }
+    #admin-notice-editor .side-label:first-child { margin-top: 2px; }
+    #admin-notice-title {
+      width: 100%; padding: 7px 10px; font-family: inherit;
+      font-size: 12px; line-height: 1.6; color: var(--text); outline: none;
+      background: #232325; border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px; transition: border-color 0.14s ease;
+    }
+    #admin-notice-title { height: 32px; padding: 0 10px; }
+    #admin-notice-title::placeholder { color: #5f5f66; }
+    #admin-notice-title:focus { border-color: var(--accent); }
+    /* 内容模块：文字 / 输入 / 选择，每块一张小卡片 */
+    .admin-notice-add { display: inline-flex; gap: 6px; margin-left: 8px; }
+    .admin-notice-add .btn { height: 22px; padding: 0 9px; font-size: 11px; }
+    #admin-notice-blocks { display: flex; flex-direction: column; gap: 8px; }
+    .nb-card {
+      border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px;
+      padding: 8px 10px; background: rgba(255, 255, 255, 0.02);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    /* 发送时被拦下来的模块：整张卡片描红，一眼看到是哪一块没填好 */
+    .nb-card.nb-card-err { border-color: rgba(255, 155, 155, 0.55); }
+    .nb-head { display: flex; align-items: center; gap: 8px; }
+    .nb-type { font-size: 11px; color: #8a8a92; flex: 0 0 auto; }
+    .nb-head .nb-spacer { flex: 1 1 auto; }
+    .nb-head button,
+    .nb-opt-row button {
+      height: 20px; padding: 0 7px; font-size: 11px; font-family: inherit; cursor: pointer;
+      color: #8a8a92; background: transparent; border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      flex: 0 0 auto;
+    }
+    .nb-head button:hover:not([disabled]),
+    .nb-opt-row button:hover:not([disabled]) { color: var(--text); border-color: rgba(255, 255, 255, 0.22); }
+    .nb-req { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #8a8a92; cursor: pointer; }
+    .nb-req input { accent-color: var(--accent); }
+    .nb-field {
+      width: 100%; padding: 6px 9px; font-family: inherit; font-size: 12px;
+      color: var(--text); background: #232325; outline: none;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+    }
+    .nb-field:focus { border-color: var(--accent); }
+    .nb-field::placeholder { color: #5f5f66; }
+    textarea.nb-field { resize: vertical; min-height: 56px; line-height: 1.6; }
+    .nb-options { display: flex; flex-direction: column; gap: 5px; }
+    .nb-opt-row { display: flex; align-items: center; gap: 6px; }
+    .nb-opt-row .nb-field { flex: 1 1 auto; }
+    .nb-multi { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #8a8a92; cursor: pointer; }
+    .nb-multi input { accent-color: var(--accent); }
+    /* 历史条目里的状态一行：已读 / 已回答 */
+    .admin-notice-stat { font-size: 11px; color: #6b6b70; margin-top: 2px; }
+    #admin-notice-status { padding: 0 0 12px; }
+    #admin-notice-status[hidden] { display: none; }
+    #admin-notice-status-list { padding: 2px 14px; display: flex; flex-direction: column; gap: 6px; }
+    .ns-row {
+      border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; padding: 8px 10px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .ns-top { display: flex; align-items: center; gap: 8px; }
+    .ns-name { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ns-answer { font-size: 11px; color: #a9a9b0; line-height: 1.6; word-break: break-word; }
+    .ns-answer b { color: #8a8a92; font-weight: 500; }
+    .admin-notice-targets {
+      max-height: 220px; overflow-y: auto; margin-top: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 6px 10px;
+    }
+    .admin-notice-targets label {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 12px; color: #cfcfd6; padding: 4px 0; cursor: pointer;
+    }
+    .admin-notice-targets input { accent-color: var(--accent); }
+    /* 发送结果 / 失败原因：直接显示在抽屉里，不能只靠右上角那个小状态点 */
+    .admin-notice-tip {
+      margin: 6px 14px 4px; padding: 7px 10px; font-size: 12px; line-height: 1.6;
+      border-radius: 6px;
+    }
+    .admin-notice-tip[hidden] { display: none; }
+    .admin-notice-tip.err {
+      color: #ff9b9b; background: rgba(255, 155, 155, 0.1);
+      border: 1px solid rgba(255, 155, 155, 0.3);
+    }
+    .admin-notice-tip.ok {
+      color: #7ee2a8; background: rgba(74, 222, 128, 0.1);
+      border: 1px solid rgba(74, 222, 128, 0.28);
+    }
+    .admin-notice-item {
+      border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 8px;
+    }
+    .admin-notice-head { display: flex; align-items: flex-start; gap: 10px; }
+    .admin-notice-head h4 { flex: 1 1 auto; min-width: 0; }
+    .admin-notice-del {
+      flex: 0 0 auto; height: 22px; padding: 0 8px; margin-top: -2px;
+      font-size: 11px; font-family: inherit; cursor: pointer;
+      color: #8a8a92; background: transparent; border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+    }
+    .admin-notice-del:hover:not([disabled]) {
+      color: #ff8a8a; border-color: rgba(255, 138, 138, 0.45);
+      background: rgba(255, 138, 138, 0.08);
+    }
+    .admin-notice-del[disabled] { opacity: 0.5; cursor: default; }
+    .admin-notice-item h4 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--text); }
+    .admin-notice-item .meta { font-size: 11px; color: #6b6b70; }
+    .admin-notice-item .text {
+      margin-top: 4px; font-size: 12px; color: #a9a9b0; line-height: 1.6;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+
+    .drawer-wide table.admin-table th,
+    .drawer-wide table.admin-table td { padding-left: 14px; padding-right: 14px; }
+    .drawer-wide table.admin-table td.code { word-break: break-all; max-width: 260px; white-space: normal; }
+    /* 日志抽屉比默认 400px 宽一些：接口路径要放得下 */
+    .drawer.drawer-wide { width: 560px; }
+    /* 抽屉里的下拉：跟输入框完全同高同描边 */
+    .drawer-field .dd-trigger { height: 30px; padding: 0 10px; font-size: 12px; }
+    .drawer-field select {
+      height: 30px; padding: 0 26px 0 8px; font-size: 12px; outline: none;
+      background-color: #232325; color: #f2f2f7;
+      border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
+      background-position: right 8px center;
+      transition: border-color 0.14s ease;
+    }
+    .drawer-field select:focus { border-color: var(--accent); }
+    /* 设备管理抽屉：设备码挂在小标题旁边，一行状态徽标 + 两个操作按钮 */
+    .drawer-code {
+      font-size: 11px; color: var(--num-dim);
+      -webkit-user-select: none; user-select: none;
+    }
+    .drawer-inline { display: flex; align-items: center; gap: 8px; }
+    /* 状态行里的两个按钮跟左边的状态徽标同高同字号（原来 24px/12px，比徽标大一圈） */
+    .drawer-inline > .admin-tag { height: 20px; }
+    .drawer-inline .btn.admin-chip {
+      height: 20px; padding: 0 7px; border-radius: 4px; font-size: 11px;
+      display: inline-flex; align-items: center; justify-content: center;
+      flex: 0 0 auto; line-height: 1;
+    }
+    .drawer .btn.admin-danger { color: #f87171; border-color: rgba(248, 113, 113, 0.28); }
+    .drawer .btn.admin-danger:hover:not([disabled]) {
+      color: #fca5a5; border-color: rgba(248, 113, 113, 0.5);
+      background: rgba(248, 113, 113, 0.1);
+    }
+
+    /* 终端档案（设置页）：设备节点 + 称号 + 进度 + 成就 */
+    .profile-title {
+      margin-top: 6px; font-size: 24px; font-weight: 700; letter-spacing: 0.04em;
+      color: var(--text); line-height: 1.15;
+    }
+    .profile-sub { margin-top: 6px; font-size: 12px; color: var(--num-dim); letter-spacing: 0.02em; }
+    /* 授权期限：并入终端档案，和称号信息同一套排版 */
+    .profile-expire {
+      margin-top: 10px; display: flex; align-items: center; gap: 10px;
+      font-size: 12px; color: var(--num-dim);
+    }
+    .profile-expire-label { color: var(--num-dim); }
+    .profile-expire-value { color: var(--text); font-variant-numeric: tabular-nums; }
+    .profile-expire .btn { height: 26px; padding: 0 10px; font-size: 12px; }
+    .profile-progress {
+      margin-top: 12px; height: 4px; border-radius: 2px;
+      background: rgba(255, 255, 255, 0.08); overflow: hidden;
+    }
+    .profile-progress-bar {
+      height: 100%; width: 0; border-radius: 2px;
+      background: var(--accent); transition: width 0.3s ease;
+    }
+    .profile-progress-text { margin-top: 6px; font-size: 11px; color: var(--num-dim); letter-spacing: 0.02em; }
+    .profile-achievements { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .profile-achievements:empty { display: none; }
+    .profile-chip {
+      display: inline-flex; align-items: center; height: 20px; padding: 0 8px;
+      border-radius: 4px; font-size: 11px; color: var(--text);
+      background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .profile-link {
+      align-self: flex-start; margin-top: 10px; background: none; border: none; padding: 0;
+      color: var(--muted); font-size: 12px; cursor: pointer; text-decoration: none;
+    }
+    .profile-link:hover { color: var(--text); }
+
+    /* 公告页 */
+    /* 未读提示：公告名后一个小红点 */
+    .nav-badge {
+      margin-left: auto; width: 7px; height: 7px; border-radius: 50%;
+      background: #ef4444; flex: 0 0 auto;
+    }
+    .nav-badge[hidden] { display: none; }
+    /* 通知中心：同在线时长榜，卡片框铺满内容区、列表内部滚动 */
+    #page-notice.active { display: flex; flex-direction: column; min-height: 0; }
+    #page-notice.active .notice-card { flex: 1 1 auto; min-height: 0; height: auto; }
+    #page-notice.active .notice-card .card-body { overflow-y: auto; }
+    .notice-list { display: flex; flex-direction: column; gap: 2px; padding: 2px 2px 6px; }
+    /* 通知中心列表：标题一行 + 元信息一行，整行悬停高亮（外层卡片框不动） */
+    .notice-item {
+      display: flex; gap: 10px; align-items: flex-start;
+      padding: 12px 10px; border-radius: 8px;
+      cursor: pointer; transition: background 0.12s ease;
+    }
+    .notice-item:hover { background: rgba(255, 255, 255, 0.04); }
+    .notice-item-dot {
+      flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%;
+      background: #ef4444; margin-top: 7px;
+    }
+    .notice-item-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .notice-item-title {
+      font-size: 13px; color: #cfcfd6;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .notice-item.unread .notice-item-title { color: #fff; font-weight: 600; }
+    .notice-item-meta {
+      font-size: 11px; color: var(--num-dim);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .notice-detail .blk { margin-bottom: 14px; }
+    .notice-detail .blk-text { white-space: pre-wrap; color: #cfcfd6; font-size: 13px; line-height: 1.7; }
+    .notice-detail .blk-label { font-size: 12px; color: var(--text); margin-bottom: 6px; }
+    .notice-detail .blk-input {
+      width: 100%; height: 30px; padding: 0 10px; font-size: 12px; font-family: inherit;
+      color: var(--text); background: #232325; outline: none;
+      border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 6px;
+    }
+    .notice-detail .blk-option { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cfcfd6; padding: 4px 0; }
+    /* 输入弹窗里的提示一律灰色（不再用红色错误色） */
+    .notice-hint { margin-top: 10px; font-size: 12px; color: var(--num-dim); }
+    /* 弹窗里的单行输入框（改名 / API Key）*/
+    .modal-input {
+      width: 100%; height: 34px; padding: 0 10px;
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; font-size: 13px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .modal-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15); }
+    /* 弹窗里的说明文字（中性灰，不是错误提示）*/
+    .modal-tip { margin-top: 10px; font-size: 12px; color: var(--num-dim); }
+    /* 授权申请结果弹窗正文：和其它弹窗正文同一套白字排版 */
+    .applymsg-body { white-space: pre-wrap; color: #cfcfd6; font-size: 13px; line-height: 1.7; }
+    .modal-tip[hidden] { display: none; }
+    /* 数据迁移 / 系统维护弹窗：每个输入框上面一行自己的小标题 */
+    .notice-modal .modal-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+    .notice-modal .modal-field:last-of-type { margin-bottom: 0; }
+    .notice-modal .modal-label { font-size: 12px; color: var(--num-dim); }
+    /* 系统维护：时间字段（外观和输入框一致，点击弹自绘选择器） */
+    .maint-field {
+      width: 100%; height: 34px; padding: 0 10px; text-align: left;
+      display: flex; align-items: center;
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; font-size: 13px; font-family: inherit; outline: none;
+      transition: border-color 0.15s ease; cursor: pointer;
+    }
+    .maint-field:hover { border-color: #46464c; }
+    .maint-field .maint-empty { color: var(--num-dim); }
+    /* 自绘时间选择器 */
+    .maint-picker {
+      position: fixed; z-index: 570; width: 300px; padding: 10px 12px;
+      background: #1c1c1e; border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    .maint-picker[hidden] { display: none; }
+    .maint-picker-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .maint-nav {
+      width: 26px; height: 26px; padding: 0; background: transparent; border: none;
+      color: #9a9aa0; cursor: pointer; font-size: 16px; line-height: 1;
+    }
+    .maint-nav:hover { color: var(--text); }
+    .maint-month { font-size: 13px; color: var(--text); }
+    .maint-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); margin-bottom: 2px; }
+    .maint-weekdays span { text-align: center; font-size: 11px; color: var(--num-dim); padding: 2px 0; }
+    .maint-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+    .maint-day {
+      height: 26px; padding: 0; background: transparent; border: none;
+      color: var(--text); font-size: 12px; border-radius: 6px; cursor: pointer;
+    }
+    .maint-day:hover { background: rgba(255, 255, 255, 0.08); }
+    .maint-day.is-selected { background: var(--accent); color: #101114; }
+    .maint-day.is-other { color: #55555b; }
+    .maint-time { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+    .maint-time-input {
+      width: 46px; height: 26px; padding: 0; text-align: center;
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; font-size: 12px; font-family: inherit; outline: none;
+    }
+    .maint-time-input:focus { border-color: var(--accent); }
+    .maint-colon { color: var(--num-dim); font-size: 13px; }
+    /* 勿扰模式弹窗：下拉 + 自定义小时 */
+    #dnd-modal .dnd-row { display: flex; align-items: center; gap: 10px; max-width: 260px; }
+    #dnd-modal .settings-select { flex: 1 1 auto; min-width: 0; }
+    #dnd-modal .dd-trigger { height: 30px; padding: 0 10px; }
+    #dnd-modal input.dnd-hours {
+      flex: 0 0 84px; width: 84px; height: 30px; padding: 0 8px; text-align: center;
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; font-size: 13px; font-family: inherit; outline: none;
+      font-variant-numeric: tabular-nums; -moz-appearance: textfield;
+    }
+    #dnd-modal input.dnd-hours::-webkit-outer-spin-button,
+    #dnd-modal input.dnd-hours::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    #dnd-modal input.dnd-hours[hidden] { display: none !important; }
+    .notice-meta { padding: 0 20px 6px; font-size: 11px; color: var(--num-dim); }
+    #notice-view-hint { margin: 0 20px 8px; }
+    .notice-view-invalid .blk-input,
+    .notice-view-invalid .blk-option { border-color: rgba(248, 113, 113, 0.55); }
+    .notice-hint[hidden] { display: none; }
+
+    /* 时长榜 */
+    .rank-card .card-head { display: flex; align-items: center; justify-content: space-between; }
+    .seg { display: inline-flex; background: rgba(255, 255, 255, 0.06); border-radius: 6px; padding: 2px; }
+    .seg-btn {
+      height: 24px; padding: 0 10px; border: 0; border-radius: 4px; font-size: 12px;
+      color: var(--num-dim); background: transparent; cursor: pointer;
+    }
+    .seg-btn.active { color: var(--text); background: rgba(255, 255, 255, 0.1); }
+    .rank-list { display: flex; flex-direction: column; }
+    .rank-row {
+      display: flex; align-items: center; gap: 12px; padding: 10px 4px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05); font-size: 13px;
+    }
+    .rank-row:last-child { border-bottom: 0; }
+    .rank-no { width: 22px; text-align: right; font-variant-numeric: tabular-nums; color: var(--num-dim); }
+    .rank-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rank-title { font-size: 11px; }
+    .rank-self { color: var(--accent); }
+    /* 置顶标记：和表格里的 .admin-tag 同一套形状（4px 圆角小标签），用暖色区分 */
+    .rank-pin {
+      flex: 0 0 auto; display: inline-flex; align-items: center;
+      padding: 1px 7px; border-radius: 4px; font-size: 11px;
+      color: #fcd34d; background: rgba(251, 191, 36, 0.1);
+      border: 1px solid rgba(251, 191, 36, 0.3);
+    }
+    .rank-minutes { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: var(--text); }
+    .rank-hint { padding: 8px 4px; font-size: 12px; color: var(--num-dim); }
+
+    /* 活跃日历：GitHub 原样（10px 方块、3px 间距，宽度按周数铺开） */
+    /* 不设 overflow：活跃日历不截获滚轮事件，鼠标在上面时页面照常滚动 */
+    .cal-body { display: flex; flex-direction: column; gap: 4px; }
+    .cal-months {
+      display: flex; height: 16px; font-size: 11px; color: var(--num-dim);
+      padding-left: 38px; overflow: hidden;
+    }
+    .cal-months span { flex: 0 0 auto; overflow: visible; white-space: nowrap; }
+    .cal-rows { display: flex; gap: 8px; align-items: flex-start; }
+    .cal-weekdays {
+      display: grid; grid-template-rows: repeat(7, 10px); gap: 3px;
+      width: 30px; font-size: 11px; color: var(--num-dim);
+      align-items: center; justify-items: start; text-align: left;
+    }
+    .cal-grid {
+      display: grid; grid-auto-flow: column; grid-auto-columns: 10px;
+      grid-template-rows: repeat(7, 10px); gap: 3px;
+    }
+    .cal-cell { width: 10px; height: 10px; border-radius: 2px; background: rgba(255, 255, 255, 0.06); }
+    .cal-cell.lv1 { background: #0e4429; }
+    .cal-cell.lv2 { background: #006d32; }
+    .cal-cell.lv3 { background: #26a641; }
+    .cal-cell.lv4 { background: #39d353; }
+    /* Less / More 图例：左右两端和日历砖块区域对齐（砖块区左起 38px、总宽 686px） */
+    .cal-legend {
+      display: flex; align-items: center; gap: 3px; margin-top: 10px;
+      margin-left: 38px; width: 686px; padding-right: 14px; justify-content: flex-end;
+      font-size: 10px; color: var(--num-dim);
+    }
+    .cal-legend .cal-legend-label { line-height: 1; }
+    /* 授权设备表：固定表格布局 + 百分比列宽（随窗口自适应，任何宽度都不溢出）。
+       列顺序：名称 / 称号 / 设备码 / 身份 / 剩余期限 / 在线 / 版本 / 状态 / 操作 */
+    #page-admins table.admin-table { table-layout: fixed; }
+    #page-admins table.admin-table th:nth-child(1),
+    #page-admins table.admin-table td:nth-child(1) { width: 10%; }
+    #page-admins table.admin-table th:nth-child(2),
+    #page-admins table.admin-table td:nth-child(2) { width: 10.5%; }
+    #page-admins table.admin-table th:nth-child(3),
+    #page-admins table.admin-table td:nth-child(3) { width: 21%; }
+    #page-admins table.admin-table th:nth-child(4),
+    #page-admins table.admin-table td:nth-child(4) { width: 8.5%; }
+    /* 剩余期限宽一点：让「在线」及右边整体往右挪开，不和授权期限挤在一起 */
+    #page-admins table.admin-table th:nth-child(5),
+    #page-admins table.admin-table td:nth-child(5) { width: 10%; }
+    #page-admins table.admin-table th:nth-child(6),
+    #page-admins table.admin-table td:nth-child(6),
+    #page-admins table.admin-table th:nth-child(7),
+    #page-admins table.admin-table td:nth-child(7) { width: 8.5%; }
+    /* 状态列收窄一点：「管理 / 日志」那列整体微微左移 */
+    #page-admins table.admin-table th:nth-child(8),
+    #page-admins table.admin-table td:nth-child(8) { width: 7.7%; }
+    #page-admins table.admin-table th:last-child,
+    #page-admins table.admin-table td:last-child { width: 11.9%; }
+    #page-admins table.admin-table td:nth-child(1),
+    #page-admins table.admin-table td:nth-child(2) { overflow: hidden; }
+    #page-admins table.admin-table td:nth-child(2) .admin-cell-title { max-width: 100%; }
+    /* 称号单独一列 */
+    .admin-cell-title {
+      display: inline-block; max-width: 160px; font-size: 11px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
+    }
+    /* =====================================================================
+       本地 RSS 版增量样式：隐藏功能入口、右上角三键、数据源页、本地设置页
+       ===================================================================== */
+
+    /* 顶栏隐藏后右上角三键：页面自绘，不用系统 titleBarOverlay，因此没有系统悬浮提示 */
+    .traffic-lights {
+      position: fixed; top: 0; right: 0; left: auto; z-index: 60;
+      height: 40px; gap: 0; align-items: stretch;
+      display: flex; -webkit-app-region: no-drag;
+    }
+    .win-btn {
+      width: 46px; height: 40px; border-radius: 0; background: transparent;
+      box-shadow: none; transition: background-color 0.12s ease;
+    }
+    /* 原版 .win-btn.win-close/min/max 带着红黄绿渐变，这里按同等/更高优先级覆盖掉 */
+    .traffic-lights .win-btn.win-min,
+    .traffic-lights .win-btn.win-max,
+    .traffic-lights .win-btn.win-close {
+      background: transparent; box-shadow: none; border-radius: 0;
+    }
+    #win-min { order: 1; }
+    #win-max { order: 2; }
+    #win-close { order: 3; }
+    .win-btn svg { width: 11px; height: 11px; opacity: 1; transition: none; }
+    .win-btn svg path { stroke: #d0d3d9; stroke-width: 1; }
+    .traffic-lights.glyphs-on .win-btn svg,
+    body.window-inactive .traffic-lights .win-btn svg { opacity: 1; }
+    .traffic-lights .win-btn:hover { background: rgba(255, 255, 255, 0.08); }
+    .traffic-lights .win-btn:active { background: rgba(255, 255, 255, 0.14); filter: none; }
+    #win-close:hover { background: #e81123; }
+    #win-close:hover svg path { stroke: #ffffff; }
+    body.window-inactive .traffic-lights .win-btn { background: transparent; }
+    body.window-inactive .win-btn:hover { filter: none; }
+    /* 右上角状态/时间/刷新这一组整体移除；顶部只保留页面标题 */
+    .header-actions { display: none !important; }
+    /* 顶栏改成实色，和系统原生三键的 titleBarOverlay 底色一致 */
+    .sticky-header { background-color: #121212; }
+    /* 顶部拖动条去掉后，侧栏不再为它预留 48px */
+    .sidebar { padding-top: 16px; }
+
+    /* 原版已移除的入口 */
+    .nav-btn[data-page="rank"],
+    .nav-btn[data-page="notice"],
+    .nav-btn[data-page="admins"] { display: none !important; }
+
+    /* 原版设置卡片整体隐藏，只显示本地设置 */
+    #page-settings > .settings-groups:not(.local-settings) { display: none !important; }
+    #local-settings .loc-check { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+    /* 设置页所有输入控件与下拉框同宽，右边缘统一对齐 */
+    #local-settings .settings-item-control > input,
+    #local-settings .settings-file-field {
+      flex: 0 0 200px;
+      width: 200px;
+      max-width: 200px;
+    }
+    #local-settings .settings-file-field {
+      height: 30px;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 0 2px 0 0;
+      background: #1e1e21;
+      border: 1px solid #333338;
+      border-radius: 6px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    #local-settings .settings-file-field:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    #local-settings .settings-file-field > input {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 28px;
+      box-sizing: border-box;
+      padding: 0 6px 0 10px;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 13px;
+      box-shadow: none;
+    }
+    #local-settings .settings-file-field > input::placeholder {
+      color: #6f6f75;
+    }
+    #local-settings .settings-file-field .settings-btn {
+      flex: 0 0 auto;
+      height: 24px;
+      padding: 0 10px;
+    }
+    #local-settings .settings-item-control > .dd { flex: 0 0 200px; min-width: 0; }
+    #local-settings .settings-item-control > .dd .dd-trigger { width: 100%; }
+    .src-mode-body { padding: 12px; }
+    .src-mode-body .dd { width: 220px; max-width: 100%; }
+    #local-settings .loc-path {
+      max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* 数据源页 */
+    #page-sources.active { display: flex; flex-direction: column; gap: 14px; height: 100%; min-height: 0; }
+    .src-card { flex: 0 0 auto; height: auto; max-width: none; }
+    .src-card .card-body { overflow: visible; }
+    /* 「我的数据源 / 服务器数据源」卡片撑满剩余高度，列表超出时卡片内部滚动，
+       不再随着来源数量把整页越拉越长。 */
+    #src-local-list-card,
+    #src-server-card { flex: 1 1 auto; min-height: 0; }
+    #src-local-list-card .card-body,
+    #src-server-card .card-body { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+    .src-form-body { padding: 0 12px 14px; }
+    .src-form {
+      display: grid; grid-template-columns: 200px minmax(260px, 1fr) 170px auto; gap: 10px 12px;
+      align-items: end;
+    }
+    .src-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .src-field > span { font-size: 12px; color: #8a8a90; }
+    .src-field input,
+    .src-form input[type="text"],
+    .src-form input[type="number"] {
+      background: #1e1e21; color: var(--text); border: 1px solid #333338;
+      border-radius: 6px; padding: 0 10px; height: 30px; font-size: 13px; outline: none;
+      width: 100%; box-sizing: border-box; transition: border-color 0.15s ease;
+    }
+    .src-field input:focus,
+    .src-form input[type="text"]:focus,
+    .src-form input[type="number"]:focus {
+      border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.15);
+    }
+    .src-check {
+      display: inline-flex; align-items: center; gap: 6px; height: 30px;
+      font-size: 13px; color: var(--text); cursor: pointer; white-space: nowrap;
+    }
+    .src-check input { width: 16px; height: 16px; accent-color: var(--accent); }
+    .src-form-actions { display: flex; align-items: center; gap: 8px; grid-column: 1 / -1; }
+    .src-form-actions .btn { height: 30px; display: inline-flex; align-items: center; }
+    .src-msg { margin-top: 8px; min-height: 18px; font-size: 12px; color: var(--muted); }
+    .src-msg:empty { display: none; }
+    .src-list-head { display: flex; align-items: center; gap: 10px; }
+    .src-list-head .btn { height: 26px; padding: 0 10px; font-size: 12px; }
+    .src-list { padding: 0 12px 8px; overflow: visible; }
+    .src-row {
+      display: flex; align-items: center; gap: 12px; padding: 11px 4px;
+      border-bottom: 1px solid #1a1a1d;
+    }
+    .src-row:last-child { border-bottom: none; }
+    .src-main { flex: 1 1 auto; min-width: 0; }
+    .src-name { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); }
+    .src-url {
+      margin-top: 3px; font-size: 12px; color: #7f8088;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .src-meta { margin-top: 4px; font-size: 11px; color: #6f6f75; }
+    .src-actions {
+      display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+      flex-wrap: wrap; justify-content: flex-end;
+    }
+    .src-actions .btn {
+      height: 26px; padding: 0 10px; font-size: 12px;
+      display: inline-flex; align-items: center;
+    }
+    .src-tag {
+      font-size: 11px; padding: 1px 6px; border-radius: 4px;
+      border: 1px solid transparent; white-space: nowrap;
+    }
+    .src-tag.ok, .src-tag.err, .src-tag.off {
+      color: #9a9aa0; background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.08);
+    }
+    .src-danger { color: #f87171 !important; }
+    @media (max-width: 1150px) {
+      .src-form { grid-template-columns: 1fr 1fr; }
+      .src-field-url { grid-column: 1 / -1; }
+      .src-form-actions { grid-column: 1 / -1; }
+    }
+  </style>
+</head>
+<body class="access-pending">
+  <!-- 系统标题栏和页面顶部拖动条都隐藏；窗口用内容区顶部拖动，右上角用窗口原生三键 -->
+  <div class="app">
+    <!-- ================= 侧边栏 ================= -->
+    <aside class="sidebar">
+      <nav class="side-nav">
+        <!-- 图标取自 Lucide 官方图标（layout-dashboard / search / file-text / activity / settings），
+             直接内联 SVG 路径，无需引入 React 依赖 -->
+        <button class="nav-btn active" data-page="dashboard" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1" /><rect width="7" height="5" x="14" y="3" rx="1" /><rect width="7" height="9" x="14" y="12" rx="1" /><rect width="7" height="5" x="3" y="16" rx="1" /></svg>网络看板
+        </button>
+        <button class="nav-btn" data-page="events" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg>事件追踪
+        </button>
+        <button class="nav-btn" data-page="custom" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /><path d="M10 9H8" /><path d="M16 13H8" /><path d="M16 17H8" /></svg>自定义事件
+        </button>
+        <button class="nav-btn" data-page="sources" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9" /><path d="M4 4a16 16 0 0 1 16 16" /><circle cx="5" cy="19" r="1" /></svg>数据源
+        </button>
+        <button class="nav-btn" data-page="rank" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13" /><path d="M8 12h13" /><path d="M8 18h13" /><path d="M3 6h.01" /><path d="M3 12h.01" /><path d="M3 18h.01" /></svg>在线时长榜
+        </button>
+        <button class="nav-btn" data-page="notice" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.268 21a2 2 0 0 0 3.464 0" /><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" /></svg>通知中心<span class="nav-badge" id="notice-badge" hidden></span>
+        </button>
+        <button class="nav-btn" data-page="monitor" type="button" style="display:none">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg>任务监控
+        </button>
+        <button class="nav-btn" data-page="admins" type="button" style="display:none">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" /></svg>授权管理
+        </button>
+        <button class="nav-btn" data-page="settings" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></svg>设置选项
+        </button>
+      </nav>
+
+      <div class="side-group" id="sb-dash">
+        <div>
+          <label class="side-label" for="source-select">数据源</label>
+          <select id="source-select">
+            <option value="">全部</option>
+          </select>
+        </div>
+        <div>
+          <label class="side-label" for="scope-select">词频统计范围</label>
+          <select id="scope-select">
+            <option value="最新一批">最新一批</option>
+            <option value="最近 24 小时" selected>最近 24 小时</option>
+            <option value="全库">全库</option>
+          </select>
+        </div>
+        <div>
+          <label class="side-label">Top N</label>
+          <div class="range-line">
+            <input id="topn" type="range" min="5" max="50" step="5" value="10" />
+            <span id="topn-value">10</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="side-group hidden" id="sb-events">
+        <div>
+          <label class="side-label" for="events-hours">回看时间窗</label>
+          <select id="events-hours">
+            <option value="24" selected>24 小时</option>
+            <option value="72">72 小时</option>
+            <option value="168">168 小时</option>
+            <option value="720">720 小时</option>
+          </select>
+        </div>
+        <div>
+          <label class="side-label" for="events-limit">列表条数</label>
+          <select id="events-limit">
+            <option value="20">20 条</option>
+            <option value="50">50 条</option>
+            <option value="100">100 条</option>
+            <option value="0" selected>全部</option>
+          </select>
+        </div>
+        <div>
+          <label class="side-label" for="events-dynamic">显示设置</label>
+          <select id="events-dynamic">
+            <option value="1" selected>仅展示有动态发展的事件</option>
+            <option value="0">展示全部事件</option>
+          </select>
+        </div>
+      </div>
+
+    </aside>
+
+    <!-- ================= 主区域 ================= -->
+    <main class="main-scroll-container">
+      <!-- 吸顶 Header：必须是滚动容器的直接子元素，内容随页面切换改文案 -->
+      <div class="sticky-header">
+        <div class="title"><span id="page-title-text">网络看板</span></div>
+        <div class="header-actions">
+          <span id="status" class="status--connecting">加载中</span>
+          <span class="header-sep" aria-hidden="true"></span>
+          <span class="sub" id="updated">—</span>
+          <span class="header-sep" aria-hidden="true"></span>
+          <span id="dnd-bell" class="dnd-bell" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" /><path d="M17 17H4a2 2 0 0 1-2-3 14.3 14.3 0 0 0 1-2" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /><path d="m2 2 20 20" /></svg>
+          </span>
+          <button id="refresh" class="refresh-btn" type="button">
+            <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /></svg><span>刷新</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="content-body">
+      <!-- 网络看板 -->
+      <section id="page-dashboard" class="page active">
+        <div class="metrics" id="metrics-dash"></div>
+        <div class="board-grid">
+          <div class="card">
+            <div class="card-head"><h2 id="board-title">跨平台热点 TOP 10</h2><span class="muted" id="board-count"></span></div>
+            <div class="card-body" id="board-rows"><div class="empty">暂无数据</div></div>
+          </div>
+          <div class="card">
+          <div class="card-head"><h2>新上榜话题数</h2></div>
+          <div class="card-body"><div id="chart-new" class="chart"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2 id="words-title">高频词 TOP 10</h2></div>
+          <div class="card-body"><div id="chart-words" class="chart"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>平均热度</h2></div>
+          <div class="card-body"><div id="chart-heat" class="chart"></div></div>
+        </div>
+        </div>
+        <div class="bottom-grid">
+          <div class="card">
+            <div class="card-head"><h2>词云</h2></div>
+            <div class="card-body cloud" id="cloud"><span class="empty">暂无数据</span></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>数据源概览</h2></div>
+            <div class="card-body" id="sources-rows"><div class="empty">暂无数据</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 事件追踪 -->
+      <section id="page-events" class="page">
+        <div class="metrics" id="metrics-events"></div>
+
+        <div class="event-layout">
+          <div class="card event-main">
+            <div class="card-head">
+              <h2>事件列表</h2>
+              <input id="events-search" class="search-input" type="text" placeholder="搜索事件…" />
+            </div>
+            <div class="card-body" id="events-rows"><div class="empty">加载中…</div></div>
+          </div>
+          <div class="card event-detail">
+            <div class="card-head">
+              <div class="head-title-line">
+                <h2 id="event-title">事件详情</h2>
+                <button id="similar-btn" class="btn" type="button">查相似事件</button>
+              </div>
+              <span class="muted" id="event-meta"></span>
+            </div>
+            <div class="card-body detail-split">
+              <div class="detail-body">
+                <div id="chart-event-heat" class="chart-freeze"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bottom-split">
+          <div class="card event-llm">
+            <div class="card-head llm-head">
+              <h2>大模型分析</h2>
+              <div class="toolbar llm-actions">
+                <button id="analyze-btn" class="btn" type="button">分析事件</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="llm-scroll">
+                <div id="llm-box" class="llm-slot llm-center"></div>
+              </div>
+            </div>
+          </div>
+          <div class="card event-timeline-card">
+            <div class="card-head"><h2>时间线</h2></div>
+            <div class="card-body"><div class="tl" id="event-timeline"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 自定义事件：布局与事件追踪一致（左列表 / 右详情；底部大模型分析左 50% + 时间线右 50%） -->
+      <section id="page-custom" class="page">
+        <div class="event-layout">
+          <div class="card event-main">
+            <div class="card-head">
+              <h2>自定义事件列表</h2>
+              <input id="custom-search" class="search-input" type="text" placeholder="搜索事件…" />
+            </div>
+            <div class="card-body" id="custom-rows"><div class="empty">加载中…</div></div>
+          </div>
+          <div class="card event-detail">
+            <div class="card-head custom-head">
+              <h2 id="custom-title">事件详情</h2>
+              <span class="muted" id="custom-meta"></span>
+              <div class="head-actions">
+                <button id="custom-edit-btn" class="btn" type="button">编辑时间线</button>
+                <button id="custom-similar-btn" class="btn" type="button">查相似事件</button>
+              </div>
+            </div>
+            <div class="card-body detail-split">
+              <div class="toolbar" id="custom-edit-bar" style="display:none;margin-bottom:8px">
+                <input type="text" id="custom-node-title" placeholder="节点标题" style="flex:1;min-width:140px" />
+                <div class="dd dd-pick" style="width:132px">
+                  <input type="text" id="custom-node-date" class="dd-value" readonly placeholder="日期" title="节点日期" />
+                  <div class="dd-menu dd-calendar" id="custom-node-date-menu"></div>
+                </div>
+                <div class="dd dd-pick" style="width:92px">
+                  <input type="text" id="custom-node-time" class="dd-value" readonly placeholder="时间" title="节点时间" />
+                  <div class="dd-menu dd-timepicker" id="custom-node-time-menu"></div>
+                </div>
+                <input type="text" id="custom-node-url" placeholder="链接" style="flex:1;min-width:120px" />
+                <input type="text" id="custom-node-sources" placeholder="平台，逗号分隔" style="width:120px" />
+                <button id="custom-node-add" class="btn" type="button">添加</button>
+              </div>
+              <div class="detail-body">
+                <div id="chart-custom-heat" class="chart-freeze"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="bottom-split">
+          <div class="card event-llm">
+            <div class="card-head llm-head">
+              <h2>大模型分析</h2>
+              <div class="toolbar llm-actions">
+                <button id="custom-analyze-btn" class="btn" type="button">分析事件</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="llm-scroll">
+                <div id="custom-summary" class="llm-slot llm-center"></div>
+              </div>
+            </div>
+          </div>
+          <div class="card event-timeline-card">
+            <div class="card-head"><h2>时间线</h2></div>
+            <div class="card-body"><div class="tl" id="custom-timeline"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 数据源：本地模式显示 RSS 源；服务器模式只显示服务器提供的源 -->
+      <section id="page-sources" class="page">
+        <div class="card src-card">
+          <div class="card-head">
+            <h2>数据模式</h2>
+          </div>
+          <div class="card-body src-mode-body">
+            <select id="src-mode-select" aria-label="数据模式">
+              <option value="local">本地模式</option>
+              <option value="server">服务器模式</option>
+            </select>
+          </div>
+        </div>
+        <div class="card src-card" id="src-local-list-card">
+          <div class="card-head">
+            <h2>我的数据源</h2>
+            <div class="src-list-head">
+              <span class="muted" id="src-count"></span>
+              <button id="src-add-open" class="btn" type="button">添加数据源</button>
+              <button id="src-refresh-all" class="btn" type="button">全部立即拉取</button>
+            </div>
+          </div>
+          <div class="card-body src-list" id="src-list"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="card src-card" id="src-server-card" hidden>
+          <div class="card-head">
+            <h2>服务器数据源</h2>
+            <div class="src-list-head">
+              <span class="muted" id="src-server-status"></span>
+              <button id="src-server-refresh" class="btn" type="button">重新连接</button>
+            </div>
+          </div>
+          <div class="card-body src-list" id="src-server-list"><div class="empty">加载中…</div></div>
+        </div>
+      </section>
+
+      <!-- 任务监控 -->
+      <section id="page-monitor" class="page">
+        <div class="metrics" id="metrics-monitor"></div>
+        <div class="card monitor-table">
+          <div class="card-head"><h2>最近 60 次采集</h2></div>
+          <div class="card-body">
+            <table class="mon">
+              <thead>
+                <tr><th>时间</th><th>数据源</th><th>状态</th><th>耗时(s)</th><th>新增</th><th>错误信息</th></tr>
+              </thead><tbody id="monitor-rows"></tbody></table>
+          </div>
+        </div>
+        <!-- 下半段：只列失败的采集任务，列名和标签样式跟上面那张表一致 -->
+        <div class="card monitor-fail">
+          <div class="card-head">
+            <h2>失败任务</h2>
+            <span class="admin-count" id="monitor-fail-count">0</span>
+          </div>
+          <div class="card-body">
+            <table class="mon mon-fixed">
+              <colgroup></colgroup>
+              <thead>
+                <tr><th>时间</th><th>数据源</th><th>状态</th><th>耗时(s)</th><th>新增</th><th>错误信息</th></tr>
+              </thead><tbody id="monitor-fail-rows"></tbody></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 授权管理（仅管理员 + SSH 连接模式显示） -->
+      <section id="page-admins" class="page">
+        <div class="card admin-card">
+          <div class="card-head admin-head">
+            <label class="admin-switch">
+              <input type="checkbox" id="admin-apply-enabled" />
+              <span>允许终端提交申请</span>
+            </label>
+            <span class="admin-tag warn" id="admin-apply-note" hidden>系统自动关闭</span>
+            <label class="admin-switch">
+              <input type="checkbox" id="admin-all-suspended" />
+              <span>一键停用</span>
+            </label>
+            <button id="admin-apply-open" class="btn admin-btn-sm admin-entry" type="button">
+              待审批申请<span class="admin-count" id="admin-apply-count">0</span>
+            </button>
+            <button id="admin-notice-open" class="btn admin-btn-sm admin-entry" type="button">通知推送</button>
+            <button id="admin-add-open" class="btn admin-btn-sm admin-entry" type="button">添加设备</button>
+            <button id="admin-refresh" class="btn admin-btn-sm" type="button">刷新</button>
+          </div>
+          <div class="card-body admin-table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr><th>名称</th><th>称号</th><th>设备码</th><th>身份</th><th>剩余期限</th><th>在线</th><th>版本</th><th>状态</th><th>操作</th></tr>
+              </thead>
+              <tbody id="admin-device-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <!-- 设置 -->
+      <!-- 时长榜 -->
+      <section id="page-rank" class="page">
+        <div class="card rank-card">
+          <div class="card-head">
+            <div class="seg" id="rank-window">
+              <button class="seg-btn active" data-win="today" type="button">今日</button>
+              <button class="seg-btn" data-win="week" type="button">本周</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="rank-list" id="rank-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 公告：系统通知只提示有未读，点开软件在这里看 -->
+      <section id="page-notice" class="page">
+        <div class="card notice-card" id="notice-list-card">
+          <div class="card-head">
+            <div class="seg" id="notice-window">
+              <button class="seg-btn active" data-win="week" type="button">本周</button>
+              <button class="seg-btn" data-win="all" type="button">全部</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="notice-list" id="notice-list"></div>
+          </div>
+        </div>
+      </section>
+
+            <section id="page-settings" class="page">
+        <div class="settings-groups">
+          <!-- 身份与安全 -->
+          <div class="settings-group">
+            <div class="settings-group-title">身份与安全</div>
+            <div class="settings-list">
+              <div class="settings-item" id="card-devname">
+                <span class="settings-item-label">设备名称</span>
+                <span class="settings-item-control">
+                  <input id="device-name" class="device-code item-input" readonly value="—" aria-label="设备名称" />
+                  <button id="device-name-edit" class="btn settings-btn" type="button">修改</button>
+                </span>
+              </div>
+              <div class="settings-item" id="card-code">
+                <span class="settings-item-label">设备码</span>
+                <span class="settings-item-control">
+                  <input id="device-code" class="device-code item-input" readonly value="—" aria-label="设备码" />
+                  <button id="device-code-copy" class="btn settings-btn" type="button">复制</button>
+                </span>
+              </div>
+              <div class="settings-item" id="card-expire">
+                <span class="settings-item-label">授权期限</span>
+                <span class="settings-item-control">
+                  <span class="item-value" id="device-expire">—</span>
+                  <button id="renew-apply" class="btn settings-btn" type="button" disabled>申请续期</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 授权申请（未授权 / 停用 / 到期时出现） -->
+          <div class="settings-group">
+            <div class="settings-group-title">授权申请</div>
+            <div class="card settings-list" id="card-apply" hidden>
+              <div class="settings-item">
+                <span class="settings-item-label">状态</span>
+                <span class="settings-item-control">
+                  <span class="item-value" id="restricted-title">设备未授权</span>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">名称</span>
+                <span class="settings-item-control">
+                  <input type="text" id="apply-name" placeholder="张三-办公室" maxlength="40" />
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">申请原因</span>
+                <span class="settings-item-control">
+                  <input type="text" id="apply-reason" placeholder="申请原因" maxlength="200" />
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">提交</span>
+                <span class="settings-item-control">
+                  <button id="apply-submit" class="btn" type="button">提交申请</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 终端档案 -->
+          <div class="settings-group">
+            <div class="settings-group-title">终端档案</div>
+            <div class="card settings-card" id="card-device">
+              <div class="profile-title" id="profile-title">—</div>
+              <div class="profile-sub" id="profile-sub"></div>
+              <div class="profile-progress"><div class="profile-progress-bar" id="profile-progress-bar"></div></div>
+              <div class="profile-progress-text" id="profile-progress-text"></div>
+              <div class="profile-achievements" id="profile-achievements"></div>
+              <button class="profile-link" id="profile-titles" type="button">称号说明</button>
+            </div>
+          </div>
+
+          <!-- 称号特权（按等级解锁）：链接行样式，点整行 -->
+          <div class="settings-group">
+            <div class="settings-group-title">称号特权</div>
+            <div class="settings-list">
+              <div class="settings-item settings-item-link" id="profile-suffix-row" role="button" tabindex="0" hidden>
+                <span class="settings-item-label">更换后缀</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+              <div class="settings-item settings-item-link" id="profile-top" role="button" tabindex="0" hidden>
+                <span class="settings-item-label">置顶时长榜</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+              <div class="settings-item settings-item-link" id="profile-broadcast" role="button" tabindex="0" hidden>
+                <span class="settings-item-label">全服广播</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 活跃日历 -->
+          <div class="settings-group">
+            <div class="settings-group-title">活跃日历</div>
+            <div class="card settings-card" id="card-calendar">
+              <div class="cal-body">
+                <div class="cal-months" id="cal-months"></div>
+                <div class="cal-rows">
+                  <div class="cal-weekdays"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
+                  <div class="cal-grid" id="stats-calendar"></div>
+                </div>
+                <div class="cal-legend">
+                  <span class="cal-legend-label">Less</span>
+                  <span class="cal-cell"></span>
+                  <span class="cal-cell lv1"></span>
+                  <span class="cal-cell lv2"></span>
+                  <span class="cal-cell lv3"></span>
+                  <span class="cal-cell lv4"></span>
+                  <span class="cal-legend-label">More</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 使用偏好 -->
+          <div class="settings-group">
+            <div class="settings-group-title">使用偏好</div>
+            <div class="settings-list">
+              <div class="settings-item" id="card-dnd">
+                <span class="settings-item-label">勿扰模式</span>
+                <span class="settings-item-control">
+                  <span class="item-value" id="dnd-current">关闭</span>
+                  <button id="dnd-edit" class="btn settings-btn" type="button">设置</button>
+                </span>
+              </div>
+              <div class="settings-item" id="card-apikey">
+                <span class="settings-item-label">API Key</span>
+                <span class="settings-item-control">
+                  <input type="password" id="api-key-input" class="item-input" placeholder="未设置" autocomplete="off" readonly />
+                  <button id="api-key-edit" class="btn settings-btn" type="button">修改</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 管理员选项（仅管理员可见） -->
+          <div class="settings-group">
+            <div class="settings-group-title">管理员选项</div>
+            <div class="settings-list">
+              <div class="settings-item" id="card-conn" hidden>
+                <span class="settings-item-label">连接方式</span>
+                <span class="settings-item-control">
+                  <div class="settings-select">
+                    <select id="conn-mode">
+                      <option value="tunnel">内网穿透</option>
+                      <option value="ssh">SSH</option>
+                    </select>
+                  </div>
+                  <button id="conn-save" class="btn settings-btn" type="button">立即生效</button>
+                </span>
+              </div>
+              <div class="settings-item" id="card-sshhost" hidden>
+                <span class="settings-item-label">SSH 主机</span>
+                <span class="settings-item-control">
+                  <input id="ssh-host" type="text" placeholder="SSH 主机" />
+                  <button id="ssh-host-save" class="btn settings-btn" type="button">保存</button>
+                </span>
+              </div>
+              <div class="settings-item" id="watermark-card" hidden>
+                <span class="settings-item-label">屏幕水印</span>
+                <span class="settings-item-control">
+                  <div class="settings-select">
+                    <select id="watermark-mode">
+                      <option value="on">显示</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </div>
+                  <button id="watermark-save" class="btn settings-btn" type="button">保存</button>
+                </span>
+              </div>
+              <div class="settings-item" id="maint-card" hidden>
+                <span class="settings-item-label">系统维护</span>
+                <span class="settings-item-control">
+                  <span class="item-value" id="maint-current">未设置</span>
+                  <button id="maint-edit" class="btn settings-btn" type="button">设置</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 关于 -->
+          <div class="settings-group">
+            <div class="settings-group-title">关于软件</div>
+            <div class="settings-list">
+              <div class="settings-item">
+                <span class="settings-item-label">版本号</span>
+                <span class="settings-item-control">
+                  <span class="item-value" id="app-version">—</span>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">QQ内测群</span>
+                <span class="settings-item-control">
+                  <input id="qq-group" class="about-text" readonly value="1134932890" aria-label="QQ内测群号（点击复制）" />
+                </span>
+              </div>
+              <div class="settings-item settings-item-link" id="app-version-msg" role="button" tabindex="0">
+                <span class="settings-item-label">我要留言</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+              <div class="settings-item settings-item-link" id="migrate-link" role="button" tabindex="0">
+                <span class="settings-item-label">数据迁移</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+              <div class="settings-item settings-item-link" id="notice-link" role="button" tabindex="0">
+                <span class="settings-item-label">免责声明</span>
+                <span class="settings-item-chevron" aria-hidden="true">›</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- 本地 RSS 版设置；原设置卡片仍留在 DOM 里供原版脚本绑定，但整体隐藏 -->
+        <div class="settings-groups local-settings" id="local-settings">
+          <div class="settings-group">
+            <div class="settings-group-title">大模型分析</div>
+            <div class="settings-list">
+              <div class="settings-item">
+                <span class="settings-item-label">API Key</span>
+                <span class="settings-item-control"><input id="loc-llm-key" type="password" placeholder="未设置" autocomplete="off" /></span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">接口地址</span>
+                <span class="settings-item-control"><input id="loc-llm-base-url" type="text" placeholder="https://api.deepseek.com" /></span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">模型</span>
+                <span class="settings-item-control"><input id="loc-llm-model" type="text" placeholder="deepseek-flash" /></span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">操作</span>
+                <span class="settings-item-control">
+                  <button id="loc-llm-save" class="btn settings-btn" type="button">保存</button>
+                  <button id="loc-llm-test" class="btn settings-btn" type="button">测试</button>
+                </span>
+              </div>
+            </div>
+            <div class="src-msg" id="loc-llm-msg"></div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">数据模式</div>
+            <div class="settings-list">
+              <div class="settings-item">
+                <span class="settings-item-label">当前模式</span>
+                <span class="settings-item-control">
+                  <select id="loc-mode-select" aria-label="数据模式">
+                    <option value="local">本地模式</option>
+                    <option value="server">服务器模式</option>
+                  </select>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">自建服务器（服务器模式使用）</div>
+            <div class="settings-list">
+              <div class="settings-item">
+                <span class="settings-item-label">连接方式</span>
+                <span class="settings-item-control">
+                  <select id="loc-server-conn">
+                    <option value="direct">直连 HTTPS</option>
+                    <option value="frp">frp STCP</option>
+                  </select>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">访问令牌</span>
+                <span class="settings-item-control"><input id="loc-server-token" type="password" placeholder="未设置（可留空）" autocomplete="off" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="direct">
+                <span class="settings-item-label">服务器地址</span>
+                <span class="settings-item-control"><input id="loc-server-url" type="text" placeholder="https://hotlist.example.com" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">frp 服务器</span>
+                <span class="settings-item-control"><input id="loc-frp-server" type="text" placeholder="1.2.3.4:7000" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">frp 认证令牌</span>
+                <span class="settings-item-control"><input id="loc-frp-token" type="password" placeholder="未设置（可留空）" autocomplete="off" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">STCP secret</span>
+                <span class="settings-item-control"><input id="loc-frp-secret" type="password" placeholder="未设置" autocomplete="off" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">服务名</span>
+                <span class="settings-item-control"><input id="loc-frp-service" type="text" placeholder="netana" /></span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">CA 证书文件</span>
+                <span class="settings-item-control">
+                  <span class="settings-file-field">
+                    <input id="loc-frp-ca" type="text" placeholder="可选，选择 frps 的 CA 证书文件" />
+                    <button id="loc-frp-ca-browse" class="btn settings-btn" type="button">选择</button>
+                  </span>
+                </span>
+              </div>
+              <div class="settings-item" data-server-conn="frp">
+                <span class="settings-item-label">frpc 路径</span>
+                <span class="settings-item-control">
+                  <span class="settings-file-field">
+                    <input id="loc-frp-path" type="text" placeholder="选择 frpc 程序；留空则从系统 PATH 查找" />
+                    <button id="loc-frp-path-browse" class="btn settings-btn" type="button">选择</button>
+                  </span>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">操作</span>
+                <span class="settings-item-control">
+                  <button id="loc-server-save" class="btn settings-btn" type="button">保存</button>
+                  <button id="loc-server-test" class="btn settings-btn" type="button">测试</button>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">同步状态</span>
+                <span class="settings-item-control"><span class="item-value" id="loc-server-status">未连接</span></span>
+              </div>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">本地数据</div>
+            <div class="settings-list">
+              <div class="settings-item">
+                <span class="settings-item-label">本地数据</span>
+                <span class="settings-item-control">
+                  <span class="item-value loc-path" id="loc-data-dir">—</span>
+                  <button id="loc-open-data" class="btn settings-btn" type="button">打开目录</button>
+                </span>
+              </div>
+              <div class="settings-item">
+                <span class="settings-item-label">版本号</span>
+                <span class="settings-item-control"><span class="item-value" id="loc-version">—</span></span>
+              </div>
+            </div>
+          </div>
+          <div class="src-msg" id="loc-settings-msg"></div>
+        </div>
+      </section>
+      </div>
+    </main>
+  </div>
+  <!-- 我要留言：设置页底部「我要留言」按钮打开，提交后发到管理员邮箱 -->
+  <div class="notice-mask" id="msg-mask" hidden></div>
+  <div class="notice-modal" id="msg-modal" role="dialog" aria-modal="true" aria-labelledby="msg-title" hidden>
+    <div class="notice-head"><h3 id="msg-title">我要留言</h3></div>
+    <div class="notice-body">
+      <textarea id="msg-text" class="msg-text" maxlength="2000" placeholder="写下你的留言…"></textarea>
+      <div class="msg-hint" id="msg-hint"></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="msg-cancel" type="button">取消</button>
+      <button class="btn" id="msg-send" type="button">提交</button>
+    </div>
+  </div>
+  <!-- 全服广播：终端档案里点「全服广播」打开，和留言弹窗同一套样式 -->
+  <div class="notice-mask" id="broadcast-mask" hidden></div>
+  <div class="notice-modal" id="broadcast-modal" role="dialog" aria-modal="true" aria-labelledby="broadcast-title" hidden>
+    <div class="notice-head"><h3 id="broadcast-title">全服广播</h3></div>
+    <div class="notice-body">
+      <input type="text" id="broadcast-text" class="modal-input" maxlength="60" placeholder="广播内容（最多 60 字）" autocomplete="off" />
+      <div class="msg-hint" id="broadcast-hint"></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="broadcast-cancel" type="button">取消</button>
+      <button class="btn" id="broadcast-send" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 称号说明：终端档案卡里的入口，列出全部称号与权限 -->
+  <div class="notice-mask" id="titles-mask" hidden></div>
+  <div class="notice-modal" id="titles-modal" role="dialog" aria-modal="true" aria-labelledby="titles-title" hidden>
+    <div class="notice-head"><h3 id="titles-title">称号说明</h3></div>
+    <div class="notice-body">
+      <div class="titles-list">
+        <div class="title-item"><span class="title-name">赛博萌新</span><span class="title-need">0 小时</span><span class="title-desc">入门称号</span></div>
+        <div class="title-item"><span class="title-name">情报线人</span><span class="title-need">5 小时</span><span class="title-desc">时长榜上展示称号</span></div>
+        <div class="title-item"><span class="title-name" style="color:#4ade80">摸鱼学徒</span><span class="title-need">10 小时</span><span class="title-desc">称号开始显示颜色</span></div>
+        <div class="title-item"><span class="title-name" style="color:#86efac">盯盘专家</span><span class="title-need">20 小时</span><span class="title-desc">可全服广播（每天 1 次）</span></div>
+        <div class="title-item"><span class="title-name" style="color:#60a5fa">首席肉鸡</span><span class="title-need">50 小时</span><span class="title-desc">自定义称号后缀（每月 1 次）、时长榜置顶（每周 1 次）</span></div>
+        <div class="title-item"><span class="title-name" style="color:#fbbf24">赛博老祖</span><span class="title-need">100 小时</span><span class="title-desc">称号金色高亮、永久授权</span></div>
+      </div>
+      <div class="titles-note">仅统计前台活跃时长，累计时长决定称号。</div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn notice-ok" id="titles-close" type="button">关闭</button>
+    </div>
+  </div>
+  <!-- 查看通知：应用内模态（不再开右下角独立窗口） -->
+  <div class="notice-mask" id="notice-view-mask" hidden></div>
+  <div class="notice-modal" id="notice-view-modal" role="dialog" aria-modal="true" aria-labelledby="notice-view-title" hidden>
+    <div class="notice-head"><h3 id="notice-view-title">通知</h3></div>
+    <div class="notice-meta" id="notice-view-meta"></div>
+    <div class="notice-body notice-detail" id="notice-view-body"></div>
+    <div class="notice-hint" id="notice-view-hint" hidden></div>
+    <div class="notice-foot">
+      <button class="btn" id="notice-view-close" type="button">关闭</button>
+      <button class="btn" id="notice-view-submit" type="button">提交</button>
+    </div>
+  </div>
+  <!-- 修改设备名称：提交后进入管理员审批，通过后生效 -->
+  <div class="notice-mask" id="rename-mask" hidden></div>
+  <div class="notice-modal" id="rename-modal" role="dialog" aria-modal="true" aria-labelledby="rename-title" hidden>
+    <div class="notice-head"><h3 id="rename-title">修改设备名称</h3></div>
+    <div class="notice-body">
+      <input type="text" id="rename-input" class="modal-input" maxlength="40" placeholder="新的设备名称" autocomplete="off" />
+      <div class="modal-tip" id="rename-hint">待管理员审核通过后生效</div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="rename-cancel" type="button">取消</button>
+      <button class="btn" id="rename-submit" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 授权申请提交结果：应用内弹窗提示 -->
+  <div class="notice-mask" id="applymsg-mask" hidden></div>
+  <div class="notice-modal" id="applymsg-modal" role="dialog" aria-modal="true" aria-labelledby="applymsg-title" hidden>
+    <div class="notice-head"><h3 id="applymsg-title">申请已提交</h3></div>
+    <div class="notice-body">
+      <div class="applymsg-body" id="applymsg-body"></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="applymsg-ok" type="button">关闭</button>
+    </div>
+  </div>  <!-- 勿扰模式：应用内弹窗设置 -->
+  <div class="notice-mask" id="dnd-mask" hidden></div>
+  <div class="notice-modal" id="dnd-modal" role="dialog" aria-modal="true" aria-labelledby="dnd-title" hidden>
+    <div class="notice-head"><h3 id="dnd-title">勿扰模式</h3></div>
+    <div class="notice-body">
+      <div class="dnd-row">
+        <div class="settings-select">
+          <select id="dnd-mode">
+            <option value="off">关闭</option>
+            <option value="1h">1 小时</option>
+            <option value="4h">4 小时</option>
+            <option value="24h">24 小时</option>
+            <option value="custom">自定义</option>
+          </select>
+        </div>
+        <input id="dnd-hours" class="dnd-hours" type="number" min="1" max="24" step="1" value="12" aria-label="自定义时长（小时）" hidden />
+      </div>
+      <div class="modal-tip" id="dnd-hint">勿扰期间不弹系统通知，到期自动恢复</div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="dnd-cancel" type="button">取消</button>
+      <button class="btn" id="dnd-save" type="button">确定</button>
+    </div>
+  </div>  <!-- 申请续期：弹窗填写理由后提交，等管理员审批 -->
+  <div class="notice-mask" id="renew-mask" hidden></div>
+  <div class="notice-modal" id="renew-modal" role="dialog" aria-modal="true" aria-labelledby="renew-title" hidden>
+    <div class="notice-head"><h3 id="renew-title">申请续期</h3></div>
+    <div class="notice-body">
+      <input type="text" id="renew-reason" class="modal-input" maxlength="200" placeholder="申请理由" autocomplete="off" />
+      <div class="modal-tip" id="renew-hint" hidden></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="renew-cancel" type="button">取消</button>
+      <button class="btn" id="renew-submit" type="button">确定</button>
+    </div>
+  </div>  <!-- 修改 API Key：弹窗内填写，直接保存到本机，不需要审核 -->
+  <div class="notice-mask" id="apikey-mask" hidden></div>
+  <div class="notice-modal" id="apikey-modal" role="dialog" aria-modal="true" aria-labelledby="apikey-title" hidden>
+    <div class="notice-head"><h3 id="apikey-title">API Key</h3></div>
+    <div class="notice-body">
+      <input type="password" id="apikey-input-modal" class="modal-input" placeholder="输入新的 API Key" autocomplete="off" />
+      <div class="notice-hint" id="apikey-hint" hidden></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="apikey-cancel" type="button">取消</button>
+      <button class="btn" id="apikey-submit" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 更换称号后缀：弹窗输入，保存到服务端 -->
+  <div class="notice-mask" id="suffix-mask" hidden></div>
+  <div class="notice-modal" id="suffix-modal" role="dialog" aria-modal="true" aria-labelledby="suffix-title" hidden>
+    <div class="notice-head"><h3 id="suffix-title">更换后缀</h3></div>
+    <div class="notice-body">
+      <input type="text" id="suffix-input" class="modal-input" maxlength="10" placeholder="输入 10 字以内的后缀" autocomplete="off" />
+      <div class="notice-hint" id="suffix-hint" hidden></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="suffix-cancel" type="button">取消</button>
+      <button class="btn" id="suffix-submit" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 数据迁移：填目标设备 + 理由，提交后由管理员审核 -->
+  <div class="notice-mask" id="migrate-mask" hidden></div>
+  <div class="notice-modal" id="migrate-modal" role="dialog" aria-modal="true" aria-labelledby="migrate-title" hidden>
+    <div class="notice-head"><h3 id="migrate-title">数据迁移</h3></div>
+    <div class="notice-body">
+      <div class="modal-field">
+        <label class="modal-label" for="migrate-target">目标设备</label>
+        <input type="text" id="migrate-target" class="modal-input" maxlength="64" placeholder="请输入目标设备的设备码" autocomplete="off" />
+      </div>
+      <div class="modal-field">
+        <label class="modal-label" for="migrate-reason">迁移理由</label>
+        <input type="text" id="migrate-reason" class="modal-input" maxlength="200" placeholder="迁移理由" autocomplete="off" />
+      </div>
+      <div class="modal-tip">待管理员审核通过后生效</div>
+      <div class="notice-hint" id="migrate-hint" hidden></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="migrate-cancel" type="button">取消</button>
+      <button class="btn" id="migrate-submit" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 系统维护设置（管理员）：选时间段，窗口内普通成员被锁定 -->
+  <div class="notice-mask" id="maint-mask" hidden></div>
+  <div class="notice-modal" id="maint-modal" role="dialog" aria-modal="true" aria-labelledby="maint-title" hidden>
+    <div class="notice-head"><h3 id="maint-title">系统维护</h3></div>
+    <div class="notice-body">
+      <div class="modal-field">
+        <label class="modal-label">开始时间</label>
+        <button type="button" class="maint-field" id="maint-start"><span class="maint-empty">待设定</span></button>
+      </div>
+      <div class="modal-field">
+        <label class="modal-label">结束时间</label>
+        <button type="button" class="maint-field" id="maint-end"><span class="maint-empty">待设定</span></button>
+      </div>
+      <div class="notice-hint" id="maint-hint" hidden></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="maint-cancel" type="button">取消</button>
+      <button class="btn" id="maint-clear" type="button">清除</button>
+      <button class="btn" id="maint-submit" type="button">确定</button>
+    </div>
+  </div>
+  <!-- 自绘时间选择器：点维护弹窗的时间字段弹出（position: fixed，按字段位置摆放）。
+       放在弹窗外面：弹窗带 transform，fixed 子元素会相对弹窗定位而不是视口。 -->
+  <div class="maint-picker" id="maint-picker" hidden>
+    <div class="maint-picker-head">
+      <button class="maint-nav" id="maint-prev" type="button">‹</button>
+      <span class="maint-month" id="maint-month-label"></span>
+      <button class="maint-nav" id="maint-next" type="button">›</button>
+    </div>
+    <div class="maint-weekdays"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
+    <div class="maint-days" id="maint-days"></div>
+    <div class="maint-time">
+      <input type="text" id="maint-hour" class="maint-time-input" inputmode="numeric" maxlength="2" placeholder="00" aria-label="小时" />
+      <span class="maint-colon">:</span>
+      <input type="text" id="maint-minute" class="maint-time-input" inputmode="numeric" maxlength="2" placeholder="00" aria-label="分钟" />
+    </div>
+  </div>
+  <!-- 系统维护（终端锁定态弹窗，和版本过旧同一套） -->
+  <div class="notice-mask maintenance-mask" id="maintenance-mask" hidden></div>
+  <div class="notice-modal maintenance-modal" id="maintenance-modal" role="dialog" aria-modal="true" aria-labelledby="maintenance-title" hidden>
+    <div class="notice-head"><h3 id="maintenance-title">系统维护</h3></div>
+    <div class="notice-body">
+      <p id="maintenance-text"></p>
+    </div>
+    <div class="notice-foot">
+      <button class="btn notice-ok" id="maintenance-close" type="button">我知道了</button>
+    </div>
+  </div>
+  <!-- 更新完成：应用内模态（和免责声明同一样式） -->
+  <div class="notice-mask update-mask" id="update-mask" hidden></div>
+  <div class="notice-modal update-modal" id="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title" hidden>
+    <div class="notice-head"><h3 id="update-title">更新完成</h3></div>
+    <div class="notice-body">
+      <div class="update-version" id="update-version"></div>
+      <div class="update-notes" id="update-notes"></div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn notice-ok" id="update-close" type="button">知道了</button>
+    </div>
+  </div>
+  <!-- 免责声明：内容来自 notice.txt，首次启动确认一次，设置页底部也可随时打开 -->
+  <div class="notice-mask" id="notice-mask" hidden></div>
+  <div class="notice-modal" id="notice-modal" role="dialog" aria-modal="true" aria-labelledby="notice-title" hidden>
+    <div class="notice-head"><h3 id="notice-title">免责声明</h3></div>
+    <div class="notice-body" id="notice-body"></div>
+    <div class="notice-foot">
+      <button class="btn notice-close" id="notice-close" type="button">关闭</button>
+      <button class="btn notice-ok" id="notice-ok" type="button">我已知晓</button>
+    </div>
+  </div>
+  <!-- 版本过旧提醒：每次启动只要服务端判版本不一致就弹一次 -->
+  <div class="notice-mask outdated-mask" id="outdated-mask" hidden></div>
+  <div class="notice-modal outdated-modal" id="outdated-modal" role="dialog" aria-modal="true" aria-labelledby="outdated-title" hidden>
+    <div class="notice-head"><h3 id="outdated-title">版本过旧</h3></div>
+    <div class="notice-body">
+      <p>请联系管理员下载最新版安装包。</p>
+    </div>
+    <div class="notice-foot">
+      <button class="btn notice-ok" id="outdated-close" type="button">我知道了</button>
+    </div>
+  </div>
+  <!-- 服务器繁忙（终端通道占满）：和版本过旧同一套——弹窗 + 界面锁定 -->
+  <div class="notice-mask busy-mask" id="busy-mask" hidden></div>
+  <div class="notice-modal busy-modal" id="busy-modal" role="dialog" aria-modal="true" aria-labelledby="busy-title" hidden>
+    <div class="notice-head"><h3 id="busy-title">服务器繁忙</h3></div>
+    <div class="notice-body">
+      <p>服务器繁忙，请稍后再来。</p>
+      <p class="muted" id="busy-detail"></p>
+    </div>
+    <div class="notice-foot">
+      <button class="btn notice-ok" id="busy-close" type="button">我知道了</button>
+    </div>
+  </div>
+  <!-- 添加 / 编辑数据源抽屉：与时间线、查相似等原版右侧栏同一套滑出形式 -->
+  <div class="drawer-mask" id="source-mask" hidden></div>
+  <aside class="drawer" id="source-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h3 id="source-drawer-title">添加数据源</h3>
+      <span class="muted" id="src-form-mode">RSS / Atom</span>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-field">
+        <label class="side-label" for="src-name">名称</label>
+        <input id="src-name" type="text" maxlength="60" placeholder="例如：科技新闻" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="src-url">RSS 地址</label>
+        <input id="src-url" type="text" placeholder="https://example.com/feed.xml" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="src-interval">刷新间隔（分钟）</label>
+        <input id="src-interval" type="number" min="5" max="1440" step="1" value="30" />
+      </div>
+      <label class="src-check"><input id="src-enabled" type="checkbox" checked /><span>启用</span></label>
+      <div id="src-form-msg" class="src-msg"></div>
+    </div>
+    <div class="drawer-foot">
+      <button id="src-test" class="btn" type="button" style="margin-right:auto">测试地址</button>
+      <button id="src-cancel" class="btn" type="button">取消</button>
+      <button id="src-save" class="btn" type="button">添加数据源</button>
+    </div>
+  </aside>
+
+  <!-- 删除数据源确认弹窗 -->
+  <div class="notice-mask" id="src-delete-mask" hidden></div>
+  <div class="notice-modal" id="src-delete-modal" role="dialog" aria-modal="true" aria-labelledby="src-delete-title" hidden>
+    <div class="notice-head"><h3 id="src-delete-title">删除数据源</h3></div>
+    <div class="notice-body"><p id="src-delete-body"></p></div>
+    <div class="notice-foot">
+      <button class="btn" id="src-delete-cancel" type="button">取消</button>
+      <button class="btn src-danger" id="src-delete-ok" type="button">删除</button>
+    </div>
+  </div>
+
+  <!-- 时间线编辑抽屉：从右侧滑出，独立于主界面布局，图表与时间线卡片不受影响 -->
+  <div class="drawer-mask" id="timeline-drawer-mask" hidden></div>
+  <aside class="drawer" id="timeline-drawer" aria-hidden="true">
+    <div class="drawer-head"><h3>编辑时间线</h3></div>
+    <div class="drawer-body">
+      <div class="drawer-field">
+        <label class="side-label" for="timeline-drawer-title">事件标题</label>
+        <input type="text" id="timeline-drawer-title" placeholder="自定义事件标题" />
+      </div>
+      <div class="drawer-rows" id="timeline-drawer-rows"></div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="timeline-drawer-cancel" type="button">取消</button>
+      <button class="btn drawer-save" id="timeline-drawer-save" type="button">保存</button>
+    </div>
+  </aside>
+
+  <!-- 查相似事件抽屉：与编辑抽屉同一套滑出效果 -->
+  <div class="drawer-mask" id="similar-drawer-mask" hidden></div>
+  <aside class="drawer" id="similar-modal" aria-hidden="true">
+    <div class="drawer-head">
+      <h3 id="similar-modal-title">查相似事件</h3>
+      <span class="muted" id="similar-modal-meta"></span>
+    </div>
+    <div class="drawer-body">
+      <!-- 选择阶段：勾选相似事件 + 手动搜索添加其他事件 -->
+      <div id="similar-pick">
+        <div class="rows" id="similar-modal-candidates"></div>
+        <div class="modal-section">
+          <h3>其他事件</h3>
+          <div class="pick-select">
+            <div class="chips" id="manual-chips"></div>
+            <div class="manual-row">
+              <div class="pick-input-wrap">
+                <input type="text" id="manual-search" placeholder="输入关键词搜索事件…" autocomplete="off" />
+                <div class="pick-dropdown" id="manual-dropdown" style="display:none"></div>
+              </div>
+              <button id="merge-btn" class="btn" type="button">合并</button>
+            </div>
+          </div>
+        </div>
+        <div id="similar-actions-event" class="merge-field" style="margin-top:10px">
+          <span class="muted">追加到事件</span>
+          <div class="merge-append">
+            <select id="append-select"></select>
+            <button id="append-btn" class="btn" type="button">追加</button>
+          </div>
+        </div>
+        <div id="similar-actions-custom" class="toolbar" style="margin-top:10px;display:none">
+          <button id="custom-append-btn" class="btn" type="button">追加到当前事件</button>
+        </div>
+      </div>
+      <!-- 编辑阶段：合并后的时间线，可逐节点删除/恢复，确认后再提交 -->
+      <div id="similar-edit" style="display:none">
+        <div class="toolbar" style="margin-top:4px">
+          <input type="text" id="merge-title" placeholder="自定义事件标题" style="flex:1;min-width:200px" />
+        </div>
+        <div class="tl" id="merged-timeline"></div>
+        <div class="toolbar" style="margin-top:10px">
+          <span class="muted" id="merged-meta"></span>
+          <button id="merge-confirm-btn" class="btn" type="button">确认生成</button>
+          <button id="merge-back-btn" class="btn" type="button">返回选择</button>
+        </div>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <button id="similar-modal-close" class="btn" type="button">关闭</button>
+    </div>
+  </aside>
+
+  <!-- 添加授权设备抽屉：与时间线/查相似同一套右侧滑出效果 -->
+  <div class="drawer-mask" id="admin-add-mask" hidden></div>
+  <aside class="drawer" id="admin-add-drawer" aria-hidden="true">
+    <div class="drawer-head"><h3>添加授权设备</h3></div>
+    <div class="drawer-body">
+      <div class="drawer-field">
+        <label class="side-label" for="admin-add-name">名称</label>
+        <input type="text" id="admin-add-name" placeholder="这台设备叫什么" maxlength="40" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-add-code">设备码</label>
+        <input type="text" id="admin-add-code" placeholder="对方「设置选项 → 设备码」里复制" maxlength="64" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-add-role">身份</label>
+        <select id="admin-add-role">
+          <option value="member">普通成员</option>
+          <option value="admin">管理员</option>
+        </select>
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-add-days">有效天数</label>
+        <input type="number" id="admin-add-days" placeholder="留空不添加，0 = 永久" min="0" max="3650" />
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="admin-add-cancel" type="button">取消</button>
+      <button class="btn" id="admin-add-submit" type="button">添加</button>
+    </div>
+  </aside>
+
+  <!-- 单台设备管理抽屉：重命名 / 身份 / 续期 / 停用 / 移除 全在这里 -->
+  <div class="drawer-mask" id="admin-dev-mask" hidden></div>
+  <aside class="drawer" id="admin-dev-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h3>设备管理</h3>
+      <span class="drawer-code" id="admin-dev-code">—</span>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-field">
+        <label class="side-label" for="admin-dev-name">名称</label>
+        <input type="text" id="admin-dev-name" placeholder="给这台设备起个名字" maxlength="40" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-dev-role">身份</label>
+        <select id="admin-dev-role">
+          <option value="member">普通成员</option>
+          <option value="admin">管理员</option>
+        </select>
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-dev-days">有效天数</label>
+        <input type="number" id="admin-dev-days" min="0" max="3650" placeholder="留空不改，0 = 永久" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label" for="admin-dev-note">备注</label>
+        <input type="text" id="admin-dev-note" placeholder="只给自己看，方便记人" maxlength="100" />
+      </div>
+      <div class="drawer-field">
+        <label class="side-label">状态</label>
+        <div class="drawer-inline">
+          <span class="admin-tag on" id="admin-dev-status">正常</span>
+          <button class="btn admin-btn-sm admin-chip" id="admin-dev-toggle" type="button">停用</button>
+          <button class="btn admin-btn-sm admin-chip admin-danger" id="admin-dev-remove" type="button">移除</button>
+        </div>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="admin-dev-cancel" type="button">取消</button>
+      <button class="btn" id="admin-dev-save" type="button">保存</button>
+    </div>
+  </aside>
+
+  <!-- 单台设备的请求日志抽屉：近 100 条和服务器通信的记录 -->
+  <div class="drawer-mask" id="admin-log-mask" hidden></div>
+  <aside class="drawer drawer-wide" id="admin-log-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h3 id="admin-log-title">请求日志</h3>
+      <span class="admin-log-code" id="admin-log-code">—</span>
+    </div>
+    <div class="drawer-body drawer-body-flush">
+      <!-- 只显示前台记录（人在界面上操作产生的请求）；后台定时轮询不再展示 -->
+      <div class="admin-log-split">
+        <div class="admin-log-section">
+          <div class="admin-log-bar">
+            <span>前台记录</span>
+            <span class="admin-log-count" id="admin-log-fg-count">0</span>
+          </div>
+          <div class="admin-log-scroll">
+            <table class="admin-table admin-log-table">
+              <thead>
+                <tr>
+                  <th>时间</th><th>方法</th><th>接口</th><th>状态</th><th>耗时</th>
+                </tr>
+              </thead>
+              <tbody id="admin-log-fg-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="admin-log-close" type="button">关闭</button>
+    </div>
+  </aside>
+
+  <!-- 通知推送：管理员发公告，历史存在服务器，终端弹独立窗口 -->
+  <div class="drawer-mask" id="admin-notice-mask" hidden></div>
+  <aside class="drawer drawer-wide" id="admin-notice-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h3>通知推送</h3>
+      <button id="admin-notice-new" class="btn admin-btn-sm" type="button">新建</button>
+    </div>
+    <div class="drawer-body drawer-body-flush">
+      <div class="admin-notice-tip" id="admin-notice-tip" hidden></div>
+      <div id="admin-notice-history">
+        <div class="admin-log-meta">
+          <span class="admin-log-hint">历史通知</span>
+        </div>
+        <div id="admin-notice-list"></div>
+      </div>
+      <!-- 某条通知的逐台状态：已读 / 已回答 -->
+      <div id="admin-notice-status" hidden>
+        <div class="admin-log-meta">
+          <button class="btn admin-btn-sm" id="admin-notice-status-back" type="button">返回</button>
+          <span class="admin-log-hint" id="admin-notice-status-title"></span>
+        </div>
+        <div id="admin-notice-status-list"></div>
+      </div>
+      <div id="admin-notice-editor" hidden>
+        <div class="side-label">标题</div>
+        <input type="text" id="admin-notice-title" maxlength="60" placeholder="标题" />
+        <div class="side-label">
+          内容模块
+          <span class="admin-notice-add">
+            <button class="btn admin-btn-sm" data-notice-add="text" type="button">文字</button>
+            <button class="btn admin-btn-sm" data-notice-add="input" type="button">输入</button>
+            <button class="btn admin-btn-sm" data-notice-add="choice" type="button">选择</button>
+          </span>
+        </div>
+        <div id="admin-notice-blocks"></div>
+        <div class="side-label">
+          接收设备
+          <label class="admin-switch" style="margin-left:10px">
+            <input type="checkbox" id="admin-notice-all" checked />
+            <span>全选</span>
+          </label>
+        </div>
+        <div id="admin-notice-targets" class="admin-notice-targets"></div>
+        <div class="side-label" style="margin-top:14px">发送选项</div>
+        <label class="admin-switch" for="admin-notice-force">
+          <input type="checkbox" id="admin-notice-force" />
+          <span>强制通知</span>
+        </label>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="admin-notice-send" type="button" hidden>发送</button>
+      <button class="btn" id="admin-notice-close" type="button">关闭</button>
+    </div>
+  </aside>
+
+  <!-- 待审批申请抽屉：每条申请一张小卡片，字段一行一个，底部「通过 / 拒绝」 -->
+  <div class="drawer-mask" id="admin-apply-mask" hidden></div>
+  <aside class="drawer" id="admin-apply-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h3>待审批申请</h3>
+      <span class="admin-count" id="admin-apply-count-drawer">0</span>
+    </div>
+    <div class="drawer-body drawer-body-flush">
+      <div class="admin-app-list" id="admin-application-rows"></div>
+    </div>
+    <div class="drawer-foot">
+      <button class="btn" id="admin-apply-close" type="button">关闭</button>
+    </div>
+  </aside>
+
+  <script src="renderer.js"></script>
+  <script src="local-ui.js"></script>
+</body>
+</html>
