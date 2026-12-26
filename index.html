@@ -589,6 +589,10 @@
       flex: 0 0 auto; font-size: 12px; font-weight: 600; color: var(--accent);
       white-space: nowrap;
     }
+    .active-slot-list.heat .active-slot-dot {
+      background: var(--link); box-shadow: 0 0 0 3px rgba(103, 232, 249, 0.14);
+    }
+    .active-slot-list.heat .active-slot-count { color: var(--link); }
     /* ECharts 的 canvas 是显式像素尺寸：容器变宽的那一帧它比容器窄，右边会露出卡片底色，
        看着就是“图表边缘在抖”。拖动窗口期间（body.resizing）让它始终铺满容器，
        松手后撤掉这条规则，canvas 回到 ECharts 自己的精确尺寸（不会有拉伸模糊） */

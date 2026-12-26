@@ -1123,21 +1123,22 @@ function countLollipop(id, pairs, range) {
 }
 
 // 本地「新上榜话题数」活跃时段列表：只列出有新增的 6 小时时段，最新在前。
-function renderActiveSlots(id, pairs, bucketHours) {
+function renderActiveSlots(id, pairs, bucketHours, options) {
   const node = clearChartForCustom(id);
   if (!node) return;
+  const isHeat = !!(options && options.kind === 'heat');
   const active = (pairs || [])
-    .map(([ts, value]) => ({ ts, count: Number(value) || 0 }))
-    .filter((row) => row.count > 0)
+    .map(([ts, value]) => ({ ts, value: Number(value) || 0 }))
+    .filter((row) => row.value > 0)
     .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
   if (!active.length) {
-    const tip = el('div', 'empty', '暂无新增话题');
+    const tip = el('div', 'empty', isHeat ? '暂无热度数据' : '暂无新增话题');
     tip.style.cssText = 'height:100%;display:flex;align-items:center;justify-content:center;';
     node.appendChild(tip);
     return;
   }
   const step = Number(bucketHours) || 6;
-  const list = el('div', 'active-slot-list');
+  const list = el('div', isHeat ? 'active-slot-list heat' : 'active-slot-list');
   for (const row of active) {
     const text = String(row.ts || '');
     const date = text.slice(5, 10) || text;
@@ -1148,7 +1149,7 @@ function renderActiveSlots(id, pairs, bucketHours) {
     const item = el('div', 'active-slot');
     item.appendChild(el('span', 'active-slot-dot'));
     item.appendChild(el('span', 'active-slot-time', label));
-    item.appendChild(el('span', 'active-slot-count', `${row.count} 条`));
+    item.appendChild(el('span', 'active-slot-count', isHeat ? `${Math.round(row.value)}` : `${row.value} 条`));
     list.appendChild(item);
   }
   node.appendChild(list);
@@ -1965,17 +1966,11 @@ async function resolveEventKey(focus, focusTitle, hours) {
 function renderTrend(trend) {
   const points = (trend.points || []).map((p) => [p.ts, p.new_items]);
   const heat = (trend.heat || []).map((p) => [p.ts, p.avg_heat]);
-  const range = trend.range || null;
   const localTrend = Number(trend.bucket_hours) > 1;
   if (localTrend) {
-    // 本地新上榜话题数用活跃时段列表；平均热度保持折线，并做 3 点移动平均。
+    // 本地新上榜话题数和平均热度都用活跃时段列表；平均热度用蓝色区分。
     renderActiveSlots('chart-new', points, trend.bucket_hours);
-    // 平均热度只展示有数据的区间；如果末尾不到时间窗末端，横轴自适应缩到最后一个热度点，
-    // 让折线真正铺满图表，而不是右边留一截空白。
-    const heatRange = heat.length >= 2
-      ? { start: heat[0][0], end: heat[heat.length - 1][0] }
-      : range;
-    lineChart('chart-heat', movingAveragePairs(heat, 1), '#67e8f9', null, heat, heatRange);
+    renderActiveSlots('chart-heat', heat, trend.bucket_hours, { kind: 'heat' });
     return;
   }
   // 服务器模式保持原版折线图，不做柱状和移动平均。
