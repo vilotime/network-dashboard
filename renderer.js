@@ -850,9 +850,8 @@ function chartEmpty(id, text) {
   }
 }
 
-// 趋势 / 事件热度使用「针点图」：细竖线 + 圆点，不画连线，也不铺半透明面积。
-// 这样高速滚动时没有线条和面积需要重建，视觉上也更明确地显示每一次采样点。
-const NEEDLE_BASE = {
+// 趋势 / 事件热度折线图：低饱和度的细线 + 很淡的面积，保留连线连续性但不刺眼。
+const LINE_BASE = {
   grid: { left: 10, right: 14, top: 12, bottom: 8, containLabel: true },
   tooltip: {
     trigger: 'axis',
@@ -868,48 +867,50 @@ const NEEDLE_BASE = {
   },
   yAxis: {
     type: 'value',
-    min: 0,
     axisLabel: { color: '#8a8a90', fontSize: 11 },
     splitLine: { lineStyle: { color: 'rgba(255, 255, 255, 0.05)' } },
   },
   series: [{
-    id: 'dots',
+    id: 'main',
     type: 'line',
-    smooth: false,
-    // 只用它承载圆点和 axis tooltip；连线宽度为 0，不出现连续折线。
-    showSymbol: true,
+    smooth: 0.35,
+    showSymbol: false,
     symbol: 'circle',
     symbolSize: 4,
     data: [],
-    lineStyle: { color: 'transparent', width: 0, opacity: 0 },
-    itemStyle: { color: '#4ade80' },
-    emphasis: { scale: 1.4 },
-    z: 3,
-  }, {
-    id: 'stems',
-    type: 'bar',
-    silent: true,
-    tooltip: { show: false },
-    barWidth: 2,
-    data: [],
-    itemStyle: { color: '#4ade80', opacity: 0.35 },
-    z: 1,
+    lineStyle: { color: '#3fc999', width: 1.6, opacity: 0.95 },
+    itemStyle: { color: '#3fc999' },
+    areaStyle: { color: 'rgba(63, 201, 153, 0.065)' },
+    emphasis: { scale: 1.35 },
   }],
 };
+
+function hexToRgba(hex, alpha) {
+  const raw = String(hex || '').replace('#', '');
+  if (!/^[0-9a-f]{6}$/i.test(raw)) return `rgba(255, 255, 255, ${alpha})`;
+  const value = parseInt(raw, 16);
+  return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`;
+}
+
+// 原版的高亮绿/青直接画细线会有些刺眼，换成低饱和度版本；面积只留很淡一层。
+const SOFT_LINE_COLORS = {
+  '#67e8f9': '#55b4de',
+  '#4ade80': '#3fc999',
+};
+const DEFAULT_LINE_COLOR = '#3fc999';
 
 function lineChart(id, pairs, color, grid, rawPairs, xRange) {
   const chart = getChart(id);
   if (!chart) { chartEmpty(id, 'ECharts 未加载'); return; }
   if (!pairs || !pairs.length) { chart.clear(); chartEmpty(id, '暂无数据'); return; }
-  const option = JSON.parse(JSON.stringify(NEEDLE_BASE));
-  if (color) {
-    option.series[0].itemStyle.color = color;
-    option.series[1].itemStyle.color = color;
-  }
+  const option = JSON.parse(JSON.stringify(LINE_BASE));
+  const lineColor = SOFT_LINE_COLORS[color] || color || DEFAULT_LINE_COLOR;
+  option.series[0].lineStyle.color = lineColor;
+  option.series[0].itemStyle.color = lineColor;
+  option.series[0].areaStyle.color = hexToRgba(lineColor, 0.065);
   if (grid) option.grid = { ...option.grid, ...grid };
   const data = pairs.map(([ts, value]) => [ts, Number(value) || 0]);
   option.series[0].data = data;
-  option.series[1].data = data;
   const localMode = renderDataMode !== 'server';
   const scrolling = !!(document.body && document.body.classList.contains('is-scrolling'));
   // 本地和服务器模式都保留补间动画：同一系列合并更新，切换来源时曲线平滑过渡。
@@ -937,8 +938,7 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
   const useRaw = !!(rawPairs && rawPairs.length === pairs.length);
   option.tooltip.formatter = (params) => {
     const list = Array.isArray(params) ? params : [params];
-    const param = list.find((item) => item && (item.seriesId === 'dots' || item.seriesIndex === 0))
-      || list[0];
+    const param = list.find((item) => item && item.seriesIndex === 0) || list[0];
     if (!param) return '';
     const index = param.dataIndex;
     const raw = useRaw ? rawPairs[index] : pairs[index];
@@ -960,13 +960,15 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
     option.xAxis.min = xRange.start;
     option.xAxis.max = xRange.end;
   }
-  // 同类型系列合并更新以保留补间动画；只有从其他类型切回针点图系列时才整体重建，
-  // 否则 ECharts 会保留旧的 series 类型。
+  // 同类型系列合并更新以保留补间动画；从柱子/针点图等多系列状态切回折线时整体重建，
+  // 否则 ECharts 会保留旧的 series。
   let notMerge = false;
   try {
     const current = chart.getOption();
-    const prevType = current && current.series && current.series[0] && current.series[0].type;
-    notMerge = !!prevType && prevType !== 'line';
+    const series = current && current.series;
+    const prevType = series && series[0] && series[0].type;
+    const prevCount = series ? series.length : 0;
+    notMerge = !prevType || prevType !== 'line' || prevCount !== 1;
   } catch (_err) {
     notMerge = false;
   }
@@ -1446,7 +1448,7 @@ function renderTimelineBars(id, pairs, options) {
     .filter((row) => row.count > 0)
     .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
     .slice(0, 10);
-  barChart(id, active, isHeat ? '#67e8f9' : '#4ade80');
+  barChart(id, active, isHeat ? '#55b4de' : '#3fc999');
 }
 
 // 本地模式：近 7 天活跃时间轴条带。横轴是日期，纵轴是 6 小时时段。
@@ -1600,7 +1602,7 @@ function countThemeRiver(id, points, streams) {
   data.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
   const legendShow = names.length > 1;
   const option = {
-    color: ['#4ade80', '#67e8f9', '#fbbf24', '#f472b6', '#a78bfa', '#fb923c', '#38bdf8', '#f87171'],
+    color: ['#3fc999', '#55b4de', '#e2b85c', '#c58a9e', '#9a88c4', '#c9966b', '#6da7b9', '#e88a8a'],
     backgroundColor: 'transparent',
     tooltip: {
       trigger: 'axis',
@@ -1706,7 +1708,7 @@ function countHeatmap(id, pairs) {
       show: false,
       min: 0,
       max: Math.max(1, maxCount),
-      inRange: { color: ['#17201c', '#1d3b2b', '#246a43', '#2f9e62', '#4ade80'] },
+      inRange: { color: ['#17201c', '#1d3b2b', '#246a43', '#2f9e62', '#3fc999'] },
     },
     xAxis: {
       type: 'category',
@@ -1778,8 +1780,10 @@ function barChart(id, items, color) {
     series: [{
       type: 'bar',
       data: top.map((it) => Number(it.count) || 0),
-      barMaxWidth: 14,
-      itemStyle: { color: color || '#4ade80', borderRadius: [0, 4, 4, 0] },
+      barMaxWidth: 9,
+      showBackground: true,
+      backgroundStyle: { color: 'rgba(255, 255, 255, 0.04)', borderRadius: [0, 4, 4, 0] },
+      itemStyle: { color: color || '#3fc999', borderRadius: [0, 4, 4, 0] },
     }],
   };
   // 同类型柱子合并更新，切来源/切词频时保持过渡动画；跨图表类型才整体重建。
@@ -2324,7 +2328,7 @@ function renderBoard(data, isAll) {
     titleLine.appendChild(title);
     main.appendChild(titleLine);
 
-    const meta = el('div', 'row-meta');
+    const meta = el('div', isAll ? 'row-meta row-meta-sources' : 'row-meta');
     if (isAll) {
       (item.sources || []).forEach((src) => meta.appendChild(el('span', 'badge', src)));
       if (item.platform_count) meta.appendChild(el('span', 'muted', `${item.platform_count} 平台`));
@@ -2477,10 +2481,10 @@ function layoutWordCloud(box, words) {
     // 名次分档：越靠前越亮越粗（尾部少量灰，让层次不至于糊成一片绿）
     const pos = index / Math.max(items.length, 1);
     let color; let weight;
-    if (pos < 0.15) { color = '#4ade80'; weight = 700; }        // 亮绿
-    else if (pos < 0.45) { color = '#34d399'; weight = 600; }   // 翠绿
-    else if (pos < 0.72) { color = '#6ee7b7'; weight = 550; }   // 薄荷绿
-    else if (pos < 0.88) { color = '#a7f3d0'; weight = 500; }   // 浅绿
+    if (pos < 0.15) { color = '#3fc999'; weight = 700; }        // 青玉绿
+    else if (pos < 0.45) { color = '#34b686'; weight = 600; }   // 深青绿
+    else if (pos < 0.72) { color = '#56bfa2'; weight = 550; }   // 浅青绿
+    else if (pos < 0.88) { color = '#8bcbb8'; weight = 500; }   // 淡青绿
     else { color = '#9a9aa0'; weight = 450; }                   // 灰（尾部收尾）
     return { word, ratio, color, weight, baseRem: 0.92 + Math.pow(ratio, 0.8) * 1.3 };
   });
