@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld('netana', {
     ipcRenderer.on('app:access', (_event, payload) => callback(payload));
   },
   refresh: () => ipcRenderer.send('dashboard:refresh'),
+  // 启动加载页期间探测主进程是否仍有长任务；渲染进程用自己的帧稳定性配合判断
+  mainPing: () => invoke('app:ping'),
+  splashHidden: () => ipcRenderer.send('app:splash-hidden'),
   // 滚动期间先不推整卡数据，等滚动结束再刷新，避免滚动帧里夹着主进程重算和大块 DOM 更新
   setUiScrolling: (active) => ipcRenderer.send('ui:scrolling', !!active),
   // 主进程请求切页（点系统通知 → 通知中心）

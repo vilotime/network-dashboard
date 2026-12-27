@@ -2176,30 +2176,91 @@ function renderUpdatedAt() {
 let firstPaintSent = false;
 let firstScreenDrawn = false;         // 首屏是否已经真正画过一次
 const BOOT_SPLASH_MIN_MS = 3000;
+const BOOT_SPLASH_STABLE_MS = 1000;
+const BOOT_SPLASH_SLOW_FRAME_MS = 40;
+const BOOT_MAIN_PING_MS = 200;
+const BOOT_MAIN_SLOW_MS = 90;
 const bootSplashStartedAt = performance.now();
 let bootSplashHidden = false;
+let bootSplashWatchStarted = false;
+let bootSplashStableSince = 0;
+let bootMainStableSince = 0;
+let bootMainWatchStarted = false;
+let bootLastRenderAt = 0;
 
 function hideBootSplash() {
   if (bootSplashHidden) return;
   bootSplashHidden = true;
+  try {
+    if (window.netana && typeof window.netana.splashHidden === 'function') {
+      window.netana.splashHidden();
+    }
+  } catch (_err) { /* ignore */ }
   const splash = document.getElementById('boot-splash');
   if (!splash) return;
-  // 正常加载很快时也至少留出三秒展示加载动画，避免只闪一下
-  const wait = Math.max(0, BOOT_SPLASH_MIN_MS - (performance.now() - bootSplashStartedAt));
+  splash.classList.add('is-hidden');
   window.setTimeout(() => {
-    splash.classList.add('is-hidden');
-    window.setTimeout(() => {
-      if (splash.parentNode) splash.parentNode.removeChild(splash);
-    }, 480);
-  }, wait);
+    if (splash.parentNode) splash.parentNode.removeChild(splash);
+  }, 480);
+}
+
+// 主进程同步写大缓存时会短暂卡住，单看 rAF 帧不一定能完全反映；
+// 启动页阶段同时周期性 ping 主进程，往返超过阈值就重新等待稳定。
+async function watchBootMainHealth() {
+  if (bootMainWatchStarted) return;
+  if (!window.netana || typeof window.netana.mainPing !== 'function') return;
+  bootMainWatchStarted = true;
+  while (!bootSplashHidden) {
+    const startedAt = performance.now();
+    try {
+      await window.netana.mainPing();
+      const rtt = performance.now() - startedAt;
+      if (rtt <= BOOT_MAIN_SLOW_MS) {
+        if (!bootMainStableSince) bootMainStableSince = performance.now();
+      } else {
+        bootMainStableSince = 0;
+      }
+    } catch (_err) {
+      bootMainStableSince = 0;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, BOOT_MAIN_PING_MS));
+  }
+}
+
+// 首屏数据画完后不立刻露界面：要求主线程连续约 1 秒没有明显掉帧/长任务，
+// 让第一次启动时的数据解析、布局和图表动画先稳定下来。受限设备直接进设置页时也走这里。
+function watchBootSplashStability() {
+  if (bootSplashWatchStarted || bootSplashHidden) return;
+  bootSplashWatchStarted = true;
+  let last = performance.now();
+  const tick = (now) => {
+    if (bootSplashHidden) return;
+    const dt = now - last;
+    last = now;
+    const elapsed = now - bootSplashStartedAt;
+    const pageReady = !document.body.classList.contains('access-pending')
+      && (firstScreenDrawn || accessState !== 'ok');
+    const mainStable = typeof window.netana.mainPing !== 'function'
+      || (!!bootMainStableSince && now - bootMainStableSince >= BOOT_SPLASH_STABLE_MS);
+    // 最近一次看板重绘也可能刚启动了图表补间动画；等这轮动画也稳定下来
+    const recentlyRendered = !!bootLastRenderAt && now - bootLastRenderAt < BOOT_SPLASH_STABLE_MS;
+    if (!pageReady || elapsed < BOOT_SPLASH_MIN_MS || dt > BOOT_SPLASH_SLOW_FRAME_MS
+        || !mainStable || recentlyRendered) {
+      bootSplashStableSince = 0;
+    } else if (!bootSplashStableSince) {
+      bootSplashStableSince = now;
+    } else if (now - bootSplashStableSince >= BOOT_SPLASH_STABLE_MS) {
+      hideBootSplash();
+      return;
+    }
+    window.requestAnimationFrame(tick);
+  };
+  window.requestAnimationFrame(tick);
 }
 
 function maybeHideBootSplash() {
-  if (bootSplashHidden) return;
-  if (document.body && document.body.classList.contains('access-pending')) return;
-  // 受限设备启动时直接进入设置页，不依赖看板首屏；其余情况等首屏数据画完
-  if (!firstScreenDrawn && accessState === 'ok') return;
-  hideBootSplash();
+  // 只启动稳定性观察；真正的隐藏由连续稳定帧决定
+  watchBootSplashStability();
 }
 
 function notifyFirstPaint() {
@@ -2292,6 +2353,8 @@ function renderDashboard() {
     drawnDashboard.sources = sourcesSig;
   }
 
+  // 记录最近一次重绘时间，启动页稳定性判断会等这轮图表动画也结束
+  bootLastRenderAt = performance.now();
   // 首屏第一块内容画完 → 通知主进程可以把窗口显示出来了
   firstScreenDrawn = true;
   notifyFirstPaint();
@@ -7353,7 +7416,9 @@ document.addEventListener('DOMContentLoaded', () => {
     return;
   }
   // 极端情况下数据一直没回来，也不要把加载页永久盖在界面上
-  window.setTimeout(hideBootSplash, 10000);
+  window.setTimeout(hideBootSplash, 15000);
+  watchBootSplashStability();
+  watchBootMainHealth();
   window.netana.onData(applyDashboard);
   if (window.netana.onModeChanged) {
     window.netana.onModeChanged((payload) => {

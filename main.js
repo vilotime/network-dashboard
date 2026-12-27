@@ -1955,6 +1955,7 @@ function backgroundSyncShouldYield(control) {
     backgroundSyncPausedForScroll = true;
     return true;
   }
+  if (Date.now() < backgroundSyncGraceUntil) return true;
   return false;
 }
 
@@ -2048,6 +2049,22 @@ let rendererScrolling = false;
 let notifyPendingWhileScrolling = false;
 let backgroundSyncPausedForScroll = false;
 let scrollResumeTimer = null;
+let backgroundSyncGraceUntil = 0;
+let backgroundSyncGraceTimer = null;
+
+// 加载页刚结束给界面一个短暂的自动同步缓冲期：用户如果马上开始滚动，
+// 自动同步会继续让出；没有滚动时 1.8 秒后再恢复后台同步。
+function startPostSplashSyncGrace() {
+  backgroundSyncGraceUntil = Date.now() + 1800;
+  if (backgroundSyncGraceTimer) clearTimeout(backgroundSyncGraceTimer);
+  backgroundSyncGraceTimer = setTimeout(() => {
+    backgroundSyncGraceTimer = null;
+    backgroundSyncGraceUntil = 0;
+    if (!isQuitting && currentDataMode() === 'server' && serverRuntime.phase === 'ready') {
+      ensureServerMode(false).catch(() => {});
+    }
+  }, 1800);
+}
 
 function scheduleScrollSyncResume() {
   if (scrollResumeTimer) clearTimeout(scrollResumeTimer);
@@ -2911,6 +2928,8 @@ function registerCompatIpc() {
     return { ok: true };
   });
   ipcMain.on('app:quit', () => app.quit());
+  ipcMain.handle('app:ping', () => ({ ok: true }));
+  ipcMain.on('app:splash-hidden', () => startPostSplashSyncGrace());
   ipcMain.on('app:first-paint', () => showMainWindow());
   ipcMain.on('app:restricted', () => {});
 
