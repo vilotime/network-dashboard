@@ -838,7 +838,7 @@
       const name = status.serverName ? ` · ${status.serverName}` : '';
       const count = Array.isArray(data.sources) ? data.sources.length : 0;
       const retention = retentionLabel(status.retentionHours);
-      return `已连接${name}${retention ? ` · ${retention}` : ''} · ${count} 个来源`;
+      return `已连接${name}${retention ? ` · ${retention}` : ''} · ${count} 个数据源`;
     }
     return data && data.configReady ? '等待连接' : '未配置';
   }
