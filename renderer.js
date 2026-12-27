@@ -2435,11 +2435,27 @@ function renderBoard(data, isAll) {
     });
     row.appendChild(track);
 
-    row.appendChild(el('span', 'row-heat', isAll
-      ? `指数 ${item.rel_heat ?? ''}`
-      : String(item.heat ?? '—')));
+    // 汇总榜直接显示加权热度值，不再显示「指数」标签；榜单本身仍按同一个加权分数排序。
+    row.appendChild(el('span', 'row-heat', String(item.heat ?? '—')));
     box.appendChild(row);
   });
+  syncBoardHeatWidth(box, list);
+}
+
+// 按当前榜单里最长的热度文本决定右侧数值列宽度：
+// 追踪按钮保持同一列对齐，同时按钮到右边缘的距离随实际数字长度自适应。
+function syncBoardHeatWidth(box, list) {
+  if (!box || !list || !list.length) return;
+  const probe = el('span', 'row-heat');
+  probe.style.cssText = 'position:fixed;left:-10000px;top:0;visibility:hidden;pointer-events:none;flex:0 0 auto;width:auto;text-align:left;';
+  document.body.appendChild(probe);
+  let widest = 0;
+  for (const item of list) {
+    probe.textContent = String(item.heat ?? '—');
+    widest = Math.max(widest, probe.getBoundingClientRect().width);
+  }
+  probe.remove();
+  box.style.setProperty('--row-heat-width', `${Math.max(20, Math.ceil(widest) + 1)}px`);
 }
 
 // 热点 → 事件追踪页：选中包含该热点（source::url）的事件

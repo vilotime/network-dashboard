@@ -729,16 +729,17 @@
     /* 热度 / 指数（跨平台的「指数 N」和单平台的原始热度共用这一个类）：
        退居二线用浅灰，不再用绿色强调；数字等宽，位数对得齐 */
     .row-heat {
-      flex: 0 0 auto; color: var(--num); font-size: 12px;
+      flex: 0 0 var(--row-heat-width, 44px); text-align: right; color: var(--num);
+      font-size: 12px; white-space: nowrap;
       font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
     }
     .badge { display: inline-block; background: #26262a; color: var(--link); border-radius: 4px; padding: 1px 7px; font-size: 11px; margin-right: 6px; }
     .row-track {
-      flex: 0 0 auto; color: var(--link); font-size: 11px;
-      border: 1px solid #333338; border-radius: 4px; padding: 1px 8px;
-      cursor: pointer; margin-right: 8px; user-select: none;
+      flex: 0 0 auto; color: var(--accent); font-size: 11px;
+      border: 1px solid rgba(63, 201, 153, 0.42); border-radius: 4px; padding: 1px 8px;
+      cursor: pointer; margin-right: 4px; user-select: none;
     }
-    .row-track:hover { color: var(--accent); border-color: rgba(63, 201, 153, 0.55); }
+    .row-track:hover { color: #d9f8ed; border-color: rgba(63, 201, 153, 0.8); }
     .empty { color: var(--muted); font-size: 13px; padding: 16px 8px; }
 
     /* 任务监控：采集明细卡片随窗口高度自适应 */
