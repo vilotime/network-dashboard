@@ -944,7 +944,17 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
     const raw = useRaw ? rawPairs[index] : pairs[index];
     if (!raw) return '';
     const value = Number(raw[1]);
-    return `${raw[0] || ''}<br/>${useRaw ? '原始值' : '值'}：${Number.isFinite(value) ? Math.round(value) : ''}`;
+    // 保留原版 tooltip 的系列圆点（绿色/蓝色）；数值列靠右，时间单独一行。
+    const marker = param.marker || '';
+    const label = useRaw ? '原始值' : '';
+    const valueText = Number.isFinite(value) ? Math.round(value) : '';
+    // 外层收缩到时间文字宽度，右列和上面的时间右边缘对齐，不再把提示框撑宽
+    return '<div style="display:inline-block;text-align:left;">'
+      + `<div>${raw[0] || ''}</div>`
+      + '<div style="display:flex;align-items:center;justify-content:space-between;gap:20px;margin-top:2px;">'
+      + `<span>${marker}${label}</span>`
+      + `<span style="text-align:right;">${valueText}</span>`
+      + '</div></div>';
   };
   if (xRange && xRange.start && xRange.end) {
     option.xAxis.min = xRange.start;
