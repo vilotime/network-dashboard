@@ -454,16 +454,14 @@
       scrollbar-gutter: stable;
       padding: 0 24px 24px;        /* 底部留白：最下面的卡片不贴窗口边缘 */
     }
-    /* 吸顶 Header：毛玻璃 + 极细分隔线；上下 16px 内边距，
+    /* 吸顶 Header：实色底 + 极细分隔线；上下 16px 内边距，
        左右用负 margin 抵消容器的 24px，让底色铺满整行、文字与卡片对齐 */
     .sticky-header {
       position: sticky; top: 0; z-index: 50; flex: 0 0 auto;
       display: flex; justify-content: space-between; align-items: center; gap: 12px;
       margin: 0 -24px 16px;
       padding: 16px 24px;
-      background-color: rgba(18, 18, 18, 0.8);
-      -webkit-backdrop-filter: blur(12px);
-      backdrop-filter: blur(12px);
+      background-color: #121212;
       border-bottom: 1px solid rgba(255, 255, 255, 0.05);
       /* 顶部 48px 拖拽区被这个 header 覆盖，所以 header 的空白处也要能拖动窗口：
          同样交给系统拖动（app-region: drag），里面可点击的控件单独标 no-drag */
@@ -479,22 +477,11 @@
     .sticky-header .dd-trigger,
     .sticky-header label,
     .sticky-header a { -webkit-app-region: no-drag; }
-    /* 拖动窗口期间：毛玻璃每帧重算会让 header 底边闪，临时换成不透明纯色 */
-    body.resizing .sticky-header {
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-      background-color: #121212;
-    }
     /* 缩放时也不给卡片做任何过渡，避免边长变化被“补间”成抖动 */
     body.resizing .card,
     body.resizing .metric,
     body.resizing .wc-item { transition: none !important; }
-    /* 滚动期间关掉吸顶毛玻璃和卡片过渡：长列表滚动时不再让 GPU 每帧重算背景模糊 */
-    body.is-scrolling .sticky-header {
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-      background-color: #121212;
-    }
+    /* 滚动期间关掉卡片过渡，减少长列表滚动时的重绘 */
     body.is-scrolling .card,
     body.is-scrolling .metric,
     body.is-scrolling .wc-item { transition: none !important; }
