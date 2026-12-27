@@ -2033,21 +2033,38 @@ function notifyUpdated() {
 // ---------------------------------------------------------------------------
 // 原版界面数据推送 & 设置
 // ---------------------------------------------------------------------------
+let engineContextCache = { mode: '', revision: '', sources: null, items: null };
+
+function engineContextRevision(mode) {
+  const names = mode === 'server'
+    ? ['remote-sources.json', 'remote-items.json']
+    : ['sources.json', 'items.json'];
+  return names.map((name) => {
+    try {
+      const stat = fs.statSync(filePath(name));
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch (_err) {
+      return '-';
+    }
+  }).join('|');
+}
+
 function currentEngineContext() {
-  if (currentDataMode() === 'server') {
+  const mode = currentDataMode();
+  const revision = engineContextRevision(mode);
+  if (engineContextCache.mode === mode && engineContextCache.revision === revision) {
     return {
-      sources: readRemoteSources(),
-      items: readRemoteItems(),
+      sources: engineContextCache.sources,
+      items: engineContextCache.items,
       now: new Date(),
-      dataMode: 'server',
+      dataMode: mode,
+      revision,
     };
   }
-  return {
-    sources: readSources(),
-    items: readItems(),
-    now: new Date(),
-    dataMode: 'local',
-  };
+  const sources = mode === 'server' ? readRemoteSources() : readSources();
+  const items = mode === 'server' ? readRemoteItems() : readItems();
+  engineContextCache = { mode, revision, sources, items };
+  return { sources, items, now: new Date(), dataMode: mode, revision };
 }
 
 async function pushDashboard() {
