@@ -724,12 +724,9 @@
 
   function applyModeUI() {
     const srcSelect = byId('src-mode-select');
-    const locSelect = byId('loc-mode-select');
     if (srcSelect && srcSelect.value !== dataMode) srcSelect.value = dataMode;
-    if (locSelect && locSelect.value !== dataMode) locSelect.value = dataMode;
     if (typeof window.refreshDropdown === 'function') {
       window.refreshDropdown('src-mode-select');
-      window.refreshDropdown('loc-mode-select');
     }
     const serverMode = dataMode === 'server';
     const localCard = byId('src-local-list-card');
@@ -782,10 +779,10 @@
   }
 
   function bindModeSwitches() {
-    ['src-mode-select', 'loc-mode-select', 'loc-server-conn'].forEach((id) => {
+    ['src-mode-select', 'loc-server-conn'].forEach((id) => {
       if (typeof window.initDropdown === 'function') window.initDropdown(id);
     });
-    ['src-mode-select', 'loc-mode-select'].forEach((id) => {
+    ['src-mode-select'].forEach((id) => {
       const select = byId(id);
       if (!select || select.dataset.modeBound) return;
       select.dataset.modeBound = '1';
