@@ -2171,13 +2171,41 @@ function renderUpdatedAt() {
   $('#updated').textContent = formatCollectedAt(data.generated_at);
 }
 
-// 首帧就绪：第一块真实内容画完之后通知主进程显示窗口。
-// 窗口一直藏到这一刻，用户看到的第一帧就是完整看板，不会先闪过骨架屏/占位条。
+// 首帧就绪：第一块真实内容画完之后隐藏启动加载页，并通知主进程兜底显示窗口。
+// 窗口通常已由 ready-to-show 打开，用户先看到加载动画，再看到完整看板。
 let firstPaintSent = false;
 let firstScreenDrawn = false;         // 首屏是否已经真正画过一次
+const BOOT_SPLASH_MIN_MS = 2000;
+const bootSplashStartedAt = performance.now();
+let bootSplashHidden = false;
+
+function hideBootSplash() {
+  if (bootSplashHidden) return;
+  bootSplashHidden = true;
+  const splash = document.getElementById('boot-splash');
+  if (!splash) return;
+  // 正常加载很快时也至少留出两秒展示加载动画，避免只闪一下
+  const wait = Math.max(0, BOOT_SPLASH_MIN_MS - (performance.now() - bootSplashStartedAt));
+  window.setTimeout(() => {
+    splash.classList.add('is-hidden');
+    window.setTimeout(() => {
+      if (splash.parentNode) splash.parentNode.removeChild(splash);
+    }, 480);
+  }, wait);
+}
+
+function maybeHideBootSplash() {
+  if (bootSplashHidden) return;
+  if (document.body && document.body.classList.contains('access-pending')) return;
+  // 受限设备启动时直接进入设置页，不依赖看板首屏；其余情况等首屏数据画完
+  if (!firstScreenDrawn && accessState === 'ok') return;
+  hideBootSplash();
+}
+
 function notifyFirstPaint() {
   if (firstPaintSent) return;
   firstPaintSent = true;
+  maybeHideBootSplash();
   try {
     if (window.netana && window.netana.firstPaint) window.netana.firstPaint();
   } catch (_err) { /* 通知失败不影响使用，主进程有兜底定时器 */ }
@@ -5398,6 +5426,7 @@ function clearAccessPending() {
     accessPendingTimer = null;
   }
   document.body.classList.remove('access-pending');
+  maybeHideBootSplash();
 }
 
 async function loadAccess() {
@@ -7324,6 +7353,8 @@ document.addEventListener('DOMContentLoaded', () => {
     applyStatus('error', 'IPC 桥未就绪（preload 未加载）');
     return;
   }
+  // 极端情况下数据一直没回来，也不要把加载页永久盖在界面上
+  window.setTimeout(hideBootSplash, 10000);
   window.netana.onData(applyDashboard);
   if (window.netana.onModeChanged) {
     window.netana.onModeChanged((payload) => {

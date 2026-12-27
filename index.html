@@ -2353,9 +2353,60 @@
       .src-field-url { grid-column: 1 / -1; }
       .src-form-actions { grid-column: 1 / -1; }
     }
+
+    /* 启动加载页：窗口打开后先显示品牌加载动画，首屏数据画完再淡出 */
+    .boot-splash {
+      position: fixed; inset: 0; z-index: 10000;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: radial-gradient(ellipse at 50% 42%, #151517 0%, #0c0c0e 55%, #0a0a0b 100%);
+      -webkit-app-region: drag; user-select: none;
+      transition: opacity 0.42s ease;
+    }
+    .boot-splash.is-hidden { opacity: 0; pointer-events: none; }
+    .boot-orbit {
+      position: relative; width: 116px; height: 116px;
+      display: grid; place-items: center; margin-bottom: 22px;
+    }
+    .boot-orbit::before {
+      content: ''; position: absolute; inset: 0; border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.065);
+    }
+    .boot-orbit::after {
+      content: ''; position: absolute; inset: -1px; border-radius: 50%;
+      border: 2px solid transparent;
+      border-top-color: var(--accent);
+      border-right-color: rgba(63, 201, 153, 0.35);
+      animation: boot-orbit-spin 1.55s linear infinite;
+    }
+    .boot-orbit img {
+      position: relative; z-index: 1; width: 78px; height: 78px;
+      border-radius: 20px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+      animation: boot-breathe 2.6s ease-in-out infinite;
+    }
+    .boot-title {
+      color: var(--text); font-size: 20px; font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    .boot-hint {
+      margin-top: 8px; color: var(--muted); font-size: 12px;
+      letter-spacing: 0.02em;
+    }
+    @keyframes boot-orbit-spin { to { transform: rotate(360deg); } }
+    @keyframes boot-breathe {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(-3px) scale(1.02); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .boot-orbit::after, .boot-orbit img { animation: none; }
+    }
   </style>
 </head>
 <body class="access-pending">
+  <div id="boot-splash" class="boot-splash" role="status" aria-live="polite">
+    <div class="boot-orbit"><img src="icon.png" alt=""></div>
+    <div class="boot-title">正在启动 网络看板</div>
+    <div class="boot-hint">正在读取本地数据，请稍候</div>
+  </div>
   <!-- 系统标题栏和页面顶部拖动条都隐藏；窗口用内容区顶部拖动，右上角用窗口原生三键 -->
   <div class="app">
     <!-- ================= 侧边栏 ================= -->

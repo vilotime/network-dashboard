@@ -6,7 +6,8 @@
 // 无遥测、无账号、无在线时长/排行榜、无防截屏/水印、无自更新/系统计划任务。
 // ---------------------------------------------------------------------------
 const {
-  app, BrowserWindow, ipcMain, Menu, shell, safeStorage, clipboard, screen, dialog,
+  app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, safeStorage,
+  clipboard, screen, dialog,
 } = require('electron');
 const path = require('path');
 
@@ -157,6 +158,8 @@ let tickTimer = null;
 let workChain = Promise.resolve();
 let rendererReady = false;
 let windowShown = false;
+let tray = null;
+let isQuitting = false;
 
 // 服务器模式运行时。frp visitor 只在服务器模式下运行；切回本地模式会立刻停掉。
 let serverRuntime = {
@@ -2133,13 +2136,39 @@ async function pushDashboard() {
   }
 }
 
-function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed() || windowShown) return;
+function showMainWindow(force = false) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!force && windowShown) return;
   // 自动化联调时用 NETANA_TEST_HIDDEN=1 不弹窗，只通过 DevTools 协议检查页面
   if (process.env.NETANA_TEST_HIDDEN === '1') return;
   windowShown = true;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  try { mainWindow.setSkipTaskbar(false); } catch (_err) { /* ignore */ }
   mainWindow.show();
   mainWindow.focus();
+}
+
+function createTray() {
+  if (tray) return tray;
+  try {
+    const iconPath = path.join(__dirname, 'icon.png');
+    let icon = nativeImage.createFromPath(iconPath);
+    if (!icon.isEmpty()) icon = icon.resize({ width: 20, height: 20 });
+    tray = new Tray(icon.isEmpty() ? iconPath : icon);
+    tray.setToolTip('网络看板');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示网络看板', click: () => showMainWindow(true) },
+      { type: 'separator' },
+      { label: '退出', click: () => { isQuitting = true; app.quit(); } },
+    ]));
+    tray.on('click', () => showMainWindow(true));
+    tray.on('double-click', () => showMainWindow(true));
+    return tray;
+  } catch (err) {
+    console.error('[tray] 创建系统托盘失败:', err && err.message);
+    tray = null;
+    return null;
+  }
 }
 
 function settingsPayload() {
@@ -3102,6 +3131,10 @@ function createWindow() {
   });
   mainWindow.setBackgroundColor('#0a0a0b');
 
+  // 启动加载页已经画出来就立刻显示窗口；首屏数据未到时先看到加载动画，
+  // 而不是让窗口一直隐藏到完整看板出齐。首屏第一帧仍由 app:first-paint 兜底显示。
+  mainWindow.once('ready-to-show', () => showMainWindow());
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
@@ -3136,6 +3169,12 @@ function createWindow() {
       mainWindow.webContents.send('win:focus', { focused: false });
     }
   });
+  mainWindow.on('close', (event) => {
+    if (isQuitting || !tray) return;
+    event.preventDefault();
+    mainWindow.hide();
+    try { mainWindow.setSkipTaskbar(true); } catch (_err) { /* ignore */ }
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
     rendererReady = false;
@@ -3161,6 +3200,7 @@ function onReady() {
   migrateRemoteHeatHistory();
   cleanupStaleFrpConfig();
   registerIpc();
+  createTray();
   createWindow();
   if (readSettings().dataMode === 'server') {
     ensureServerMode(false).catch(() => {});
@@ -3178,11 +3218,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow(true);
   });
   app.whenReady().then(onReady).catch((err) => {
     console.error('[network-dashboard] 启动失败:', err);
@@ -3191,6 +3227,11 @@ if (!gotLock) {
 }
 
 app.on('before-quit', () => {
+  isQuitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch (_err) { /* ignore */ }
+    tray = null;
+  }
   for (const proc of temporaryFrpcProcs) {
     try { proc.kill('SIGTERM'); } catch (_err) { /* ignore */ }
   }
