@@ -1,7 +1,7 @@
 {
   "name": "network-dashboard",
   "productName": "网络看板",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "本地 RSS / 自建服务器 阅读器",
   "main": "main.js",
   "private": true,
