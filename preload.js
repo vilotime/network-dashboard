@@ -148,7 +148,7 @@ contextBridge.exposeInMainWorld('netana', {
       set: (config) => invoke('server:set', config),
       test: (config) => invoke('server:test', config),
       refresh: () => invoke('server:refresh'),
-      sync: () => invoke('server:sync'),
+      sync: (options) => invoke('server:sync', options),
       cancelSync: () => invoke('server:cancel-sync'),
       onSyncProgress: (callback) => {
         ipcRenderer.on('server:sync-progress', (_event, payload) => callback(payload));

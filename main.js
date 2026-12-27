@@ -48,6 +48,13 @@ const REMOTE_SYNC_COVERAGE_VERSION = 2;
 const REMOTE_HISTORY_PAGE_SIZE = 50;
 const REMOTE_BACKFILL_WINDOW_HOURS = 12;
 const REMOTE_WINDOW_PAGE_LIMIT = 200;
+const REMOTE_SYNC_DAY_OPTIONS = [3, 7, 14, 30];
+const REMOTE_SYNC_DEFAULT_DAYS = 30;
+
+function normalizeSyncDays(value) {
+  const days = Number(value);
+  return REMOTE_SYNC_DAY_OPTIONS.includes(days) ? days : REMOTE_SYNC_DEFAULT_DAYS;
+}
 // 本地保留至少覆盖事件页最大的 720 小时窗口；超出窗口的条目才丢弃。
 const REMOTE_ITEM_MAX_AGE_MS = 31 * 24 * 3600 * 1000;
 const REMOTE_SOURCES_REFRESH_MS = 5 * 60 * 1000;
@@ -436,6 +443,7 @@ function readSettings() {
       frpService: String(server.frpService || 'netana'),
       frpCaFile: String(server.frpCaFile || ''),
       frpPath: String(server.frpPath || ''),
+      syncDays: normalizeSyncDays(server.syncDays),
     },
     llm: {
       baseUrl: String(llm.baseUrl || llmEngine.DEFAULT_BASE_URL),
@@ -1170,7 +1178,21 @@ async function backfillRemoteSource(sourceId, control) {
     if (!Number.isFinite(untilMs)) {
       untilMs = Date.now() - REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
     }
-    const startMs = untilMs - REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+    const targetMs = syncSourceTargetStartMs(source, Date.now());
+    if (untilMs <= targetMs + 1000) {
+      updateRemoteSourceStatus(sourceId, {
+        backfillComplete: true,
+        backfillUntil: new Date(untilMs).toISOString(),
+        lastFetchAt: new Date().toISOString(),
+        lastStatus: 'ok',
+        lastError: '',
+      });
+      return true;
+    }
+    const startMs = Math.max(
+      untilMs - REMOTE_BACKFILL_WINDOW_HOURS * HOUR,
+      targetMs
+    );
     let snapshots;
     try {
       snapshots = await fetchRemoteWindow(source, startMs, untilMs);
@@ -1190,6 +1212,7 @@ async function backfillRemoteSource(sourceId, control) {
     const localMonthFloor = Date.now() - 31 * 24 * HOUR;
     let done = false;
     let reachedServerOldest = false;
+    if (startMs <= targetMs + 1000) done = true;
     if (sourceUsesTimestampSeq(source)) {
       if (oldestSeq > 0 && (minSeq <= oldestSeq || startMs <= oldestSeq)) {
         done = true;
@@ -1205,16 +1228,8 @@ async function backfillRemoteSource(sourceId, control) {
     }
     const nextUntil = new Date(startMs).toISOString();
     let coverageBoundary = nextUntil;
-    if (done) {
-      if (reachedServerOldest && sourceUsesTimestampSeq(source) && oldestSeq > 0) {
-        coverageBoundary = new Date(oldestSeq).toISOString();
-      } else if (snapshots.length) {
-        const earliest = snapshots.reduce((min, snapshot) => {
-          const at = Date.parse(String((snapshot && snapshot.snapshot_at) || ''));
-          return Number.isFinite(at) ? Math.min(min, at) : min;
-        }, Infinity);
-        if (Number.isFinite(earliest)) coverageBoundary = new Date(earliest).toISOString();
-      }
+    if (done && reachedServerOldest && sourceUsesTimestampSeq(source) && oldestSeq > 0) {
+      coverageBoundary = new Date(oldestSeq).toISOString();
     }
     updateRemoteSourceStatus(sourceId, {
       backfillComplete: done,
@@ -1363,12 +1378,14 @@ async function refreshRemoteSourceList(force) {
 }
 
 function syncSourceTargetStartMs(source, nowMs) {
-  const localMonthFloor = nowMs - 31 * 24 * HOUR;
+  const days = normalizeSyncDays(readSettings().server.syncDays);
+  const selectedFloor = nowMs - days * 24 * HOUR;
   if (sourceUsesTimestampSeq(source) && Number(source.oldestSeq) > 1e12) {
-    return Math.max(localMonthFloor, Math.min(nowMs, Number(source.oldestSeq)));
+    return Math.max(selectedFloor, Math.min(nowMs, Number(source.oldestSeq)));
   }
   const retentionHours = Number(serverRuntime.meta && serverRuntime.meta.retention_hours) || 24;
-  return nowMs - Math.min(31 * 24, Math.max(24, retentionHours)) * HOUR;
+  const retentionFloor = nowMs - Math.min(31 * 24, Math.max(24, retentionHours)) * HOUR;
+  return Math.max(selectedFloor, retentionFloor);
 }
 
 function readServerSyncProgress(sources) {
@@ -1406,11 +1423,46 @@ function readServerSyncProgress(sources) {
   const percent = totalMs > 0
     ? Math.max(0, Math.min(100, Math.round((coveredMs / totalMs) * 100)))
     : 100;
+  const days = normalizeSyncDays(readSettings().server.syncDays);
   let label;
   if (!sourceCount) label = '没有启用的数据源';
-  else if (allComplete) label = '历史已完整，正在检查最新快照';
-  else label = `正在拉取历史 · 已拉取 ${coveredChunks}/${totalChunks} 个 12 小时分段`;
+  else if (allComplete) label = `历史已完整 · ${sourceCount} 个来源 · 区间 ${days} 天，正在检查最新快照`;
+  else label = `正在拉取缺失历史 · ${sourceCount} 个来源 · 区间 ${days} 天`;
   return { percent, label, coveredChunks, totalChunks, allComplete };
+}
+
+function reconcileRemoteSyncWindow() {
+  const nowMs = Date.now();
+  const sources = readRemoteSources();
+  let changed = false;
+  for (const source of sources) {
+    if (source.enabled === false) continue;
+    const targetStart = syncSourceTargetStartMs(source, nowMs);
+    let boundaryMs = Date.parse(String(source.backfillUntil || ''));
+    if (!Number.isFinite(boundaryMs)) {
+      boundaryMs = Date.parse(remoteSourceCoverageStart(source.id));
+    }
+    if (!Number.isFinite(boundaryMs)) continue;
+    const boundaryIso = new Date(boundaryMs).toISOString();
+    if (source.backfillComplete) {
+      if (boundaryMs > targetStart + 1000) {
+        // 目标区间变大了，只从原覆盖边界继续向更早补。
+        source.backfillComplete = false;
+        source.backfillUntil = boundaryIso;
+        changed = true;
+      } else if (String(source.backfillUntil || '') !== boundaryIso) {
+        source.backfillUntil = boundaryIso;
+        changed = true;
+      }
+    } else if (boundaryMs <= targetStart + 1000) {
+      // 目标区间缩小，或服务端保留窗口缩短；已有数据已经覆盖目标。
+      source.backfillComplete = true;
+      source.backfillUntil = boundaryIso;
+      changed = true;
+    }
+  }
+  if (changed) writeRemoteSources(sources);
+  return changed;
 }
 
 function buildServerSyncPlan(sources) {
@@ -1438,7 +1490,12 @@ function buildServerSyncPlan(sources) {
     const olderChunks = Math.ceil(Math.max(0, untilMs - targetStart) / windowMs);
     totalUnits += 1 + olderChunks;
   }
-  return { totalUnits, enabledCount, allComplete };
+  return {
+    totalUnits,
+    enabledCount,
+    allComplete,
+    days: normalizeSyncDays(readSettings().server.syncDays),
+  };
 }
 
 function reportServerSyncWork(control) {
@@ -1449,8 +1506,11 @@ function reportServerSyncWork(control) {
   const percent = total > 0 ? Math.round((done / total) * 100) : 100;
   let label;
   if (!plan.enabledCount) label = '没有启用的数据源';
-  else if (plan.allComplete) label = `正在检查最新快照 · 已完成 ${done}/${total}`;
-  else label = `正在拉取历史 · 已拉取 ${done}/${total} 个 12 小时分段`;
+  else if (plan.allComplete) {
+    label = `正在检查最新快照 · ${plan.enabledCount} 个来源 · 区间 ${plan.days} 天`;
+  } else {
+    label = `正在拉取缺失历史 · ${plan.enabledCount} 个来源 · 区间 ${plan.days} 天`;
+  }
   control.lastPercent = percent;
   control.onProgress({
     percent,
@@ -1473,6 +1533,7 @@ async function refreshRemoteSnapshots(force, control) {
   if (settings.dataMode !== 'server') return false;
   if (control && control.canceled) return false;
   if (backgroundSyncShouldYield(control)) return false;
+  reconcileRemoteSyncWindow();
   const sources = readRemoteSources();
   if (control) {
     control.plan = buildServerSyncPlan(sources);
@@ -1910,6 +1971,7 @@ function serverPayload() {
     frpService: server.frpService,
     frpCaFile: server.frpCaFile,
     frpPath: server.frpPath,
+    syncDays: normalizeSyncDays(server.syncDays),
     configReady: serverConfigComplete(server),
     status: serverStatusSnapshot(),
     sources: readRemoteSources().map(remotePublicSource),
@@ -2451,9 +2513,23 @@ function registerIpc() {
     return serverPayload();
   });
 
-  ipcMain.handle('server:sync', async () => {
+  ipcMain.handle('server:sync', async (_event, input) => {
     if (currentDataMode() !== 'server') throw new Error('当前不是服务器模式');
     if (activeServerSyncControl) throw new Error('正在刷新服务器数据，请稍候');
+    const settings = readSettings();
+    const rawDays = input && typeof input === 'object' ? input.days : input;
+    let days = normalizeSyncDays(settings.server.syncDays);
+    if (rawDays !== undefined && rawDays !== null && rawDays !== '') {
+      const requested = Number(rawDays);
+      if (!REMOTE_SYNC_DAY_OPTIONS.includes(requested)) {
+        throw new Error('拉取区间只支持 3、7、14、30 天');
+      }
+      days = requested;
+    }
+    if (settings.server.syncDays !== days) {
+      settings.server.syncDays = days;
+      writeSettings(settings);
+    }
     const sendProgress = (payload) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('server:sync-progress', payload);

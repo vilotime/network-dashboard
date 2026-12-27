@@ -60,10 +60,55 @@
     return raw.replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, '');
   }
 
+  const SERVER_SYNC_DAY_OPTIONS = [3, 7, 14, 30];
   let serverSyncModalActive = false;
   let serverSyncCloseTimer = 0;
+  let serverSyncMode = 'closed';
+  let serverSyncSelectedDays = 30;
+  let serverSyncRunning = false;
 
-  function openServerSyncModal() {
+  function normalizedSyncDays(value) {
+    const days = Number(value);
+    return SERVER_SYNC_DAY_OPTIONS.includes(days) ? days : 30;
+  }
+
+  function updateServerSyncSelectionUI() {
+    const buttons = document.querySelectorAll('#server-sync-scope-options .sync-scope-btn');
+    buttons.forEach((button) => {
+      button.classList.toggle('is-active', Number(button.dataset.days) === serverSyncSelectedDays);
+    });
+    const note = byId('server-sync-scope-note');
+    if (!note) return;
+    const retentionHours = Number(serverState && serverState.status && serverState.status.retentionHours) || 0;
+    const retention = retentionHours > 0 ? retentionLabel(retentionHours) : '';
+    const parts = [];
+    if (retention) parts.push(`${retention}；`);
+    parts.push('只补所选范围内缺失的数据，已拉取的区间不会重复下载，本地已有数据也不会删除。');
+    if (retentionHours > 0 && serverSyncSelectedDays * 24 > retentionHours) {
+      parts.push('选择范围超过服务器保留窗口时，最多只能拉取服务端现有的数据。');
+    }
+    note.textContent = parts.join('');
+  }
+
+  function setServerSyncDialogMode(mode) {
+    serverSyncMode = mode;
+    const scope = byId('server-sync-scope');
+    const progress = byId('server-sync-progress-panel');
+    const start = byId('server-sync-start');
+    const cancel = byId('server-sync-cancel');
+    if (scope) scope.hidden = mode !== 'select';
+    if (progress) progress.hidden = mode !== 'progress';
+    if (start) {
+      start.hidden = mode !== 'select';
+      start.disabled = false;
+    }
+    if (cancel) {
+      cancel.disabled = false;
+      cancel.textContent = '取消';
+    }
+  }
+
+  function openServerSyncModal(selectedDays) {
     const mask = byId('server-sync-mask');
     const modal = byId('server-sync-modal');
     if (!mask || !modal) return;
@@ -72,17 +117,15 @@
       serverSyncCloseTimer = 0;
     }
     serverSyncModalActive = true;
+    serverSyncSelectedDays = normalizedSyncDays(selectedDays);
     const label = byId('server-sync-label');
     const fill = byId('server-sync-fill');
     const percent = byId('server-sync-percent');
-    const cancel = byId('server-sync-cancel');
     if (label) label.textContent = '正在准备拉取…';
     if (fill) fill.style.width = '0%';
     if (percent) percent.textContent = '0%';
-    if (cancel) {
-      cancel.disabled = false;
-      cancel.textContent = '取消';
-    }
+    setServerSyncDialogMode('select');
+    updateServerSyncSelectionUI();
     mask.hidden = false;
     modal.hidden = false;
     void modal.offsetWidth;
@@ -93,6 +136,7 @@
   function closeServerSyncModal() {
     if (!serverSyncModalActive) return;
     serverSyncModalActive = false;
+    serverSyncMode = 'closed';
     const mask = byId('server-sync-mask');
     const modal = byId('server-sync-modal');
     if (!mask || !modal) return;
@@ -106,7 +150,7 @@
   }
 
   function updateServerSyncProgress(payload) {
-    if (!serverSyncModalActive) return;
+    if (!serverSyncModalActive || serverSyncMode !== 'progress') return;
     const data = payload || {};
     const label = byId('server-sync-label');
     const fill = byId('server-sync-fill');
@@ -124,10 +168,51 @@
     }
   }
 
+  async function beginServerSync() {
+    if (serverSyncRunning || serverSyncMode !== 'select') return;
+    const apiRef = api();
+    if (!apiRef || !apiRef.server || typeof apiRef.server.sync !== 'function') return;
+    serverSyncRunning = true;
+    setServerSyncDialogMode('progress');
+    const label = byId('server-sync-label');
+    const fill = byId('server-sync-fill');
+    const percent = byId('server-sync-percent');
+    if (label) label.textContent = '正在准备拉取…';
+    if (fill) fill.style.width = '0%';
+    if (percent) percent.textContent = '0%';
+    const serverSync = byId('src-server-sync');
+    const oldText = serverSync ? serverSync.textContent : '';
+    if (serverSync) {
+      serverSync.disabled = true;
+      serverSync.textContent = '刷新中…';
+    }
+    try {
+      const data = await apiRef.server.sync({ days: serverSyncSelectedDays });
+      if (data) {
+        renderRemoteSources(data);
+        setServerStatus(data);
+      }
+    } catch (err) {
+      showHintPopup(`刷新失败：${errText(err)}`);
+    } finally {
+      serverSyncRunning = false;
+      closeServerSyncModal();
+      if (serverSync) {
+        serverSync.disabled = false;
+        serverSync.textContent = oldText;
+      }
+    }
+  }
+
   function bindServerSyncModal() {
     const cancel = byId('server-sync-cancel');
     if (cancel) {
       cancel.addEventListener('click', async () => {
+        if (serverSyncMode === 'select') {
+          closeServerSyncModal();
+          return;
+        }
+        if (serverSyncMode !== 'progress') return;
         const apiRef = api();
         if (!apiRef || !apiRef.server || typeof apiRef.server.cancelSync !== 'function') return;
         cancel.disabled = true;
@@ -143,6 +228,14 @@
         }
       });
     }
+    const start = byId('server-sync-start');
+    if (start) start.addEventListener('click', () => { beginServerSync(); });
+    document.querySelectorAll('#server-sync-scope-options .sync-scope-btn').forEach((button) => {
+      button.addEventListener('click', () => {
+        serverSyncSelectedDays = normalizedSyncDays(button.dataset.days);
+        updateServerSyncSelectionUI();
+      });
+    });
     const apiRef = api();
     if (apiRef && apiRef.server && typeof apiRef.server.onSyncProgress === 'function') {
       apiRef.server.onSyncProgress((payload) => updateServerSyncProgress(payload));
@@ -606,23 +699,18 @@
       serverSync.addEventListener('click', async () => {
         const apiRef = api();
         if (!apiRef || !apiRef.server || !apiRef.server.sync) return;
-        const oldText = serverSync.textContent;
-        serverSync.disabled = true;
-        serverSync.textContent = '刷新中…';
-        openServerSyncModal();
-        try {
-          const data = await apiRef.server.sync();
-          if (data) {
-            renderRemoteSources(data);
-            setServerStatus(data);
-          }
-        } catch (err) {
-          showHintPopup(`刷新失败：${errText(err)}`);
-        } finally {
-          closeServerSyncModal();
-          serverSync.disabled = false;
-          serverSync.textContent = oldText;
+        if (serverSyncRunning || serverSyncMode !== 'closed') return;
+        let days = serverState && serverState.syncDays;
+        if (!SERVER_SYNC_DAY_OPTIONS.includes(Number(days))) {
+          try {
+            const data = await apiRef.server.get();
+            if (data) {
+              serverState = data;
+              days = data.syncDays;
+            }
+          } catch (_err) { /* 使用默认区间 */ }
         }
+        openServerSyncModal(days);
       });
     }
     window.__loadSourcesPage = loadSourcesPage;
