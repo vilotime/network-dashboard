@@ -31,6 +31,15 @@ let currentPage = 'dashboard';
 // 设备授权状态由服务端决定（见下面「访问状态」一节）：accessState / deviceAdmin 都在那里初始化
 let deviceAdmin = false;
 let charts = {};
+let chartAnimationsPaused = false;
+// 折线图/事件热度用 SVG 渲染。原版 canvas 在高速滚动时容易出现 GPU 纹理残留，
+// 这些图点数很少，SVG 的 DOM 合成不会留下旧帧，外观和动画保持原样。
+const SVG_LINE_CHART_IDS = new Set([
+  'chart-new',
+  'chart-heat',
+  'chart-event-heat',
+  'chart-custom-heat',
+]);
 let lastCloudWords = [];              // 最近一次渲染的词云数据（窗口 resize 时按新尺寸重排）
 let events = [];
 let eventsTotal = 0;                  // 服务端统计的事件总数（列表可能只回前 400 条）
@@ -601,7 +610,8 @@ function getChart(id) {
   if (!charts[id]) {
     // 本地新上榜话题数会用 DOM 列表占用同一个容器；切回 ECharts 时先清掉列表节点。
     if (node.firstChild) node.innerHTML = '';
-    try { charts[id] = window.echarts.init(node, null, { renderer: 'canvas' }); } catch (_e) { return null; }
+    const renderer = SVG_LINE_CHART_IDS.has(id) ? 'svg' : 'canvas';
+    try { charts[id] = window.echarts.init(node, null, { renderer }); } catch (_e) { return null; }
     // 容器尺寸变化（拖动窗口 / 切页后布局变化）时只在布局稳定后的下一帧重排，
     // 避免拖动过程中 canvas 被拉伸错位
     if (typeof ResizeObserver !== 'undefined') {
@@ -616,6 +626,23 @@ function getChart(id) {
 // 合并到下一帧统一重排所有图表：拖动窗口时每帧只 resize 一次，画面不会错位/拉伸
 let resizeRaf = null;
 let windowAnimating = false;      // 窗口正在做最大化/还原的缩放动画
+
+// 滚动时把已经开始的 ECharts 动画暂停，停止后恢复；避免高速滚动期间
+// 图表仍逐帧更新，和 GPU 合成抢同一帧（这也是原版残影的来源之一）。
+function setChartAnimationsPaused(paused) {
+  if (chartAnimationsPaused === paused) return;
+  chartAnimationsPaused = paused;
+  Object.keys(charts).forEach((id) => {
+    const chart = charts[id];
+    if (!chart) return;
+    try {
+      const animation = chart.getZr && chart.getZr().animation;
+      if (!animation) return;
+      if (paused && typeof animation.pause === 'function') animation.pause();
+      else if (!paused && typeof animation.resume === 'function') animation.resume();
+    } catch (_err) { /* ignore */ }
+  });
+}
 
 // 自绘滑块：把「已走过」的部分用强调色填上（CSS 靠 --fill 画渐变）
 function syncRangeFill(input) {
@@ -657,11 +684,13 @@ function initAutoHideScrollbars() {
     if (document.body) {
       document.body.classList.add('is-scrolling');
       setMainScrolling(true);
+      setChartAnimationsPaused(true);
       if (bodyScrollResetTimer) window.clearTimeout(bodyScrollResetTimer);
       bodyScrollResetTimer = window.setTimeout(() => {
         bodyScrollResetTimer = 0;
         if (document.body) document.body.classList.remove('is-scrolling');
         setMainScrolling(false);
+        setChartAnimationsPaused(false);
         flushDeferredDashboardRender();
       }, 180);
     }
@@ -821,7 +850,9 @@ function chartEmpty(id, text) {
   }
 }
 
-const LINE_BASE = {
+// 趋势 / 事件热度使用「针点图」：细竖线 + 圆点，不画连线，也不铺半透明面积。
+// 这样高速滚动时没有线条和面积需要重建，视觉上也更明确地显示每一次采样点。
+const NEEDLE_BASE = {
   grid: { left: 10, right: 14, top: 12, bottom: 8, containLabel: true },
   tooltip: {
     trigger: 'axis',
@@ -837,22 +868,32 @@ const LINE_BASE = {
   },
   yAxis: {
     type: 'value',
+    min: 0,
     axisLabel: { color: '#8a8a90', fontSize: 11 },
     splitLine: { lineStyle: { color: 'rgba(255, 255, 255, 0.05)' } },
   },
   series: [{
-    id: 'main',
+    id: 'dots',
     type: 'line',
-    smooth: true,
-    // 视觉上不画折线上的数据点（悬停时仍会显示当前点，tooltip 照常工作）
-    showSymbol: false,
+    smooth: false,
+    // 只用它承载圆点和 axis tooltip；连线宽度为 0，不出现连续折线。
+    showSymbol: true,
     symbol: 'circle',
     symbolSize: 4,
     data: [],
-    lineStyle: { color: '#4ade80', width: 2 },
+    lineStyle: { color: 'transparent', width: 0, opacity: 0 },
     itemStyle: { color: '#4ade80' },
-    areaStyle: { color: 'rgba(74, 222, 128, 0.08)' },
     emphasis: { scale: 1.4 },
+    z: 3,
+  }, {
+    id: 'stems',
+    type: 'bar',
+    silent: true,
+    tooltip: { show: false },
+    barWidth: 2,
+    data: [],
+    itemStyle: { color: '#4ade80', opacity: 0.35 },
+    z: 1,
   }],
 };
 
@@ -860,19 +901,23 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
   const chart = getChart(id);
   if (!chart) { chartEmpty(id, 'ECharts 未加载'); return; }
   if (!pairs || !pairs.length) { chart.clear(); chartEmpty(id, '暂无数据'); return; }
-  const option = JSON.parse(JSON.stringify(LINE_BASE));
+  const option = JSON.parse(JSON.stringify(NEEDLE_BASE));
   if (color) {
-    option.series[0].lineStyle.color = color;
     option.series[0].itemStyle.color = color;
-    option.series[0].areaStyle.color = 'rgba(103, 232, 249, 0.08)';
+    option.series[1].itemStyle.color = color;
   }
   if (grid) option.grid = { ...option.grid, ...grid };
-  option.series[0].data = pairs.map(([ts, value]) => [ts, Number(value) || 0]);
+  const data = pairs.map(([ts, value]) => [ts, Number(value) || 0]);
+  option.series[0].data = data;
+  option.series[1].data = data;
   const localMode = renderDataMode !== 'server';
+  const scrolling = !!(document.body && document.body.classList.contains('is-scrolling'));
   // 本地和服务器模式都保留补间动画：同一系列合并更新，切换来源时曲线平滑过渡。
-  option.animationDuration = 450;
-  option.animationDurationUpdate = 400;
-  option.animationEasingUpdate = 'cubicOut';
+  // 滚动期间直接渲染到终态，等停下后再允许下一次动画。
+  option.animation = !scrolling;
+  option.animationDuration = scrolling ? 0 : 450;
+  option.animationDurationUpdate = scrolling ? 0 : 400;
+  option.animationEasingUpdate = scrolling ? 'linear' : 'cubicOut';
   if (localMode) {
     // 时间刻度在窄卡片/短时间范围下自动隐藏重叠项，避免 22:0022:0222:04… 挤在一起。
     option.xAxis.axisLabel.hideOverlap = true;
@@ -887,27 +932,25 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
         }
       }
     }
-    // 只有一个有效点时 showSymbol:false 会让它完全不可见（例如 Stack Overflow
-    // 平均热度只剩 1 个时间桶）。本地模式显示这个点，服务器模式保持原版。
-    const validCount = (option.series[0].data || [])
-      .reduce((total, [, value]) => total + (Number.isFinite(Number(value)) ? 1 : 0), 0);
-    if (validCount === 1) option.series[0].showSymbol = true;
   }
   // 移动平均只用于显示，tooltip 仍给原始值；本地和服务器模式都适用。
-  if (rawPairs && rawPairs.length === pairs.length) {
-    option.tooltip.formatter = (params) => {
-      const param = Array.isArray(params) ? params[0] : params;
-      const raw = rawPairs[param && param.dataIndex] || pairs[param && param.dataIndex];
-      if (!raw) return '';
-      const value = Number(raw[1]);
-      return `${raw[0] || ''}<br/>原始值：${Number.isFinite(value) ? Math.round(value) : ''}`;
-    };
-  }
+  const useRaw = !!(rawPairs && rawPairs.length === pairs.length);
+  option.tooltip.formatter = (params) => {
+    const list = Array.isArray(params) ? params : [params];
+    const param = list.find((item) => item && (item.seriesId === 'dots' || item.seriesIndex === 0))
+      || list[0];
+    if (!param) return '';
+    const index = param.dataIndex;
+    const raw = useRaw ? rawPairs[index] : pairs[index];
+    if (!raw) return '';
+    const value = Number(raw[1]);
+    return `${raw[0] || ''}<br/>${useRaw ? '原始值' : '值'}：${Number.isFinite(value) ? Math.round(value) : ''}`;
+  };
   if (xRange && xRange.start && xRange.end) {
     option.xAxis.min = xRange.start;
     option.xAxis.max = xRange.end;
   }
-  // 同类型系列合并更新以保留补间动画；只有从柱子等其他类型切回折线时才整体重建，
+  // 同类型系列合并更新以保留补间动画；只有从其他类型切回针点图系列时才整体重建，
   // 否则 ECharts 会保留旧的 series 类型。
   let notMerge = false;
   try {
