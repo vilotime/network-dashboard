@@ -6,8 +6,8 @@
 // 无遥测、无账号、无在线时长/排行榜、无防截屏/水印、无自更新/系统计划任务。
 // ---------------------------------------------------------------------------
 const {
-  app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, safeStorage,
-  clipboard, screen, dialog,
+  app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, nativeTheme, shell,
+  safeStorage, clipboard, screen, dialog,
 } = require('electron');
 const path = require('path');
 
@@ -2157,9 +2157,9 @@ function createTray() {
     tray = new Tray(icon.isEmpty() ? iconPath : icon);
     tray.setToolTip('网络看板');
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: '显示网络看板', click: () => showMainWindow(true) },
+      { label: '打开 网络看板', click: () => showMainWindow(true) },
       { type: 'separator' },
-      { label: '退出', click: () => { isQuitting = true; app.quit(); } },
+      { label: '退出 网络看板', click: () => { isQuitting = true; app.quit(); } },
     ]));
     tray.on('click', () => showMainWindow(true));
     tray.on('double-click', () => showMainWindow(true));
@@ -3188,6 +3188,8 @@ function createWindow() {
 // 启动
 // ---------------------------------------------------------------------------
 function onReady() {
+  // 让托盘菜单、原生右键菜单和文件对话框跟随深色界面，避免亮色系统菜单突兀
+  nativeTheme.themeSource = 'dark';
   Menu.setApplicationMenu(null);
   // 开发/排查时可以用 NETANA_DATA_DIR 指向一个临时数据目录，不碰真实数据
   dataDir = process.env.NETANA_DATA_DIR

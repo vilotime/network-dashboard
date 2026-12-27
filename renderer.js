@@ -2175,7 +2175,7 @@ function renderUpdatedAt() {
 // 窗口通常已由 ready-to-show 打开，用户先看到加载动画，再看到完整看板。
 let firstPaintSent = false;
 let firstScreenDrawn = false;         // 首屏是否已经真正画过一次
-const BOOT_SPLASH_MIN_MS = 2000;
+const BOOT_SPLASH_MIN_MS = 3000;
 const bootSplashStartedAt = performance.now();
 let bootSplashHidden = false;
 
@@ -2184,7 +2184,7 @@ function hideBootSplash() {
   bootSplashHidden = true;
   const splash = document.getElementById('boot-splash');
   if (!splash) return;
-  // 正常加载很快时也至少留出两秒展示加载动画，避免只闪一下
+  // 正常加载很快时也至少留出三秒展示加载动画，避免只闪一下
   const wait = Math.max(0, BOOT_SPLASH_MIN_MS - (performance.now() - bootSplashStartedAt));
   window.setTimeout(() => {
     splash.classList.add('is-hidden');
@@ -2366,7 +2366,6 @@ function renderBoard(data, isAll) {
 
     // 追踪按钮：跳到事件追踪页并选中该热点所属的事件（与 origin 一致）
     const track = el('span', 'row-track', '追踪');
-    track.title = '在事件追踪里查看这个热点';
     track.addEventListener('click', (event) => {
       event.stopPropagation();
       focusEventForTopic(`${item.source || ''}::${item.url || ''}`, item.title || '');
