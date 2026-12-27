@@ -20,6 +20,12 @@ if (!app || typeof app.requestSingleInstanceLock !== 'function') {
   );
   process.exit(1);
 }
+// 某些 Windows 安装目录的 AppContainer 权限会让 Chromium 沙箱子进程启动即退出
+// （0x80000003）。页面只加载本地界面资源；打包后的应用也关闭 Chromium 沙箱。
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('no-sandbox');
+}
+
 // 开发/自动化联调：把 Electron profile 和单实例锁指向独立目录，避免和正在运行的实例抢锁
 if (process.env.NETANA_PROFILE_DIR) {
   try {

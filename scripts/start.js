@@ -12,7 +12,13 @@ const electron = require('electron');
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 
-const child = spawn(electron, ['.', ...process.argv.slice(2)], {
+// 部分 Windows 环境的 AppContainer 权限会让 Chromium 沙箱子进程启动即退出
+// （0x80000003）。页面只加载本地资源，启动器显式关闭 Chromium 沙箱。
+const electronArgs = process.platform === 'win32'
+  ? ['--no-sandbox', '.', ...process.argv.slice(2)]
+  : ['.', ...process.argv.slice(2)];
+
+const child = spawn(electron, electronArgs, {
   cwd: path.join(__dirname, '..'),
   stdio: 'inherit',
   env,
