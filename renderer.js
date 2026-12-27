@@ -1864,6 +1864,7 @@ function renderTableSkeleton(tbody, rows = 6) {
 // 这样"切换数据源"在视觉上立刻响应，不必干等一次网络往返。
 const dashboardCache = new Map();
 const DASHBOARD_CACHE_MAX = 12;
+let dashboardRequestSeq = 0;
 
 // Top N 滑杆的三个刻度：最少 5、最多 50、步长 5
 const TOPN_MIN = 5;
@@ -1975,8 +1976,11 @@ function ensureHotlists(force) {
   const fresh = Date.now() - hotlistsFetchedAt < HOTLISTS_TTL_MS;
   if (!force && fresh && hotlistsBySource.size) return;
   hotlistsFetching = true;
+  const modeAtStart = renderDataMode;
   window.netana.get(`/api/hotlists?top=${TOPN_MAX}`)
     .then((res) => {
+      // 请求期间切了数据模式，别把旧数据池的榜单灌回来。
+      if (renderDataMode !== modeAtStart) return;
       ingestHotlists(res);
       hotlistsFetchedAt = Date.now();
       // 拿到新榜单后按当前选择重画一次（用户此刻可能正停在某个数据源上）
@@ -1987,6 +1991,8 @@ function ensureHotlists(force) {
 }
 
 async function loadDashboard() {
+  const requestId = ++dashboardRequestSeq;
+  const modeAtStart = renderDataMode;
   const key = dashboardQuery();
   const cached = dashboardCache.get(key);
   if (cached) {
@@ -2004,11 +2010,15 @@ async function loadDashboard() {
   // 看门狗：服务端要是算得太慢，别让界面无限转圈——8 秒就给用户一句明确提示，
   // 数据到了照样会替换（只是告诉他"不是卡死，是在等服务端"）
   const watchdog = window.setTimeout(() => {
+    if (requestId !== dashboardRequestSeq || renderDataMode !== modeAtStart) return;
     if (!dashboard) flashStatus('connecting', '看板响应较慢（服务端在算数据），已发出请求，稍等…');
     else flashStatus('connecting', '看板刷新较慢，先显示上一批数据…');
   }, 8000);
   try {
     const data = await window.netana.get(`/api/dashboard?${key}`);
+    // 请求期间数据模式 / 数据源 / 范围可能已经变了；旧响应不能把新模式的界面覆盖掉。
+    if (requestId !== dashboardRequestSeq || renderDataMode !== modeAtStart
+        || dashboardQuery() !== key) return;
     cacheDashboard(key, data);
     ingestHotlists(data);
     dashboard = data;
@@ -2018,6 +2028,8 @@ async function loadDashboard() {
     // 「标题写着 weibo、数据其实已经是全部」的错位。
     renderDashboard();
   } catch (err) {
+    if (requestId !== dashboardRequestSeq || renderDataMode !== modeAtStart
+        || dashboardQuery() !== key) return;
     // 别把渲染异常吞掉：之前只在没有旧数据时才提示状态栏，渲染报错会变成"页面空白但没提示"
     console.error('[dashboard] 加载或渲染失败', err);
     if (!dashboard) flashStatus('error', `看板加载失败：${humanError(err)}`);
@@ -7440,6 +7452,16 @@ document.addEventListener('DOMContentLoaded', () => {
     window.netana.onModeChanged((payload) => {
       renderDataMode = payload && payload.mode === 'server' ? 'server' : 'local';
       // 两套数据池切换后，清掉渲染进程里按旧模式拉取的缓存，再按当前页重拉。
+      // 当前选中的单源属于旧数据池，不能带入新数据池，否则会查出一个不存在的来源，看板空白。
+      source = '';
+      aggregateBoard = [];
+      boardLoadingKey = null;
+      const sourceSelect = $('#source-select');
+      if (sourceSelect) {
+        sourceSelect.value = '';
+        refreshDropdown('source-select');
+      }
+      drawnDashboard = { head: '', board: '', trend: '', words: '', sources: '' };
       dashboard = null;
       dashboardCache.clear();
       hotlistsBySource.clear();
