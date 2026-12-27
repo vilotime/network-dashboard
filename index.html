@@ -489,6 +489,15 @@
     body.resizing .card,
     body.resizing .metric,
     body.resizing .wc-item { transition: none !important; }
+    /* 滚动期间关掉吸顶毛玻璃和卡片过渡：长列表滚动时不再让 GPU 每帧重算背景模糊 */
+    body.is-scrolling .sticky-header {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      background-color: #121212;
+    }
+    body.is-scrolling .card,
+    body.is-scrolling .metric,
+    body.is-scrolling .wc-item { transition: none !important; }
     /* 内容区：普通页面按内容自然高度撑开（容器滚）；
        事件追踪 / 自定义事件 / 任务监控 / 授权管理 / 数据源要「整页不滚」，用剩余高度撑满 */
     .content-body { flex: 0 0 auto; display: block; }
@@ -797,6 +806,10 @@
       height: 100%; min-height: 0;
     }
     .event-row-item { cursor: pointer; }
+    #events-rows .event-row-item { height: 59px; }
+    /* 事件列表虚拟滚动：只把视口附近的行放进 DOM，长列表滚动不再逐行排版 */
+    .events-vlist { position: relative; }
+    .events-vlist-window { position: absolute; top: 0; left: 0; right: 0; }
     .event-row-item:hover { background: #1a1a1d; }
     /* 选中项：左侧 3px 主题绿竖线（用 inset 阴影，不占布局） */
     .event-row-item.selected {

@@ -36,6 +36,18 @@ let events = [];
 let eventsTotal = 0;                  // 服务端统计的事件总数（列表可能只回前 400 条）
 let eventsQuery = '';                 // 事件列表搜索关键词
 let eventsRevealAll = false;          // 定位到某事件时临时展示全部（绕开「列表条数」截断）
+const EVENT_ROW_HEIGHT = 59;
+const EVENT_ROW_BUFFER = 6;
+const eventVirtual = {
+  shown: [],
+  indexByKey: new Map(),
+  offsetTop: 0,
+  vlist: null,
+  win: null,
+  start: -1,
+  end: -1,
+  raf: 0,
+};
 let currentEventKey = '';
 let eventDetailRequestSeq = 0;         // 事件切换的代次：慢请求回来时不能覆盖后点的事件
 let pendingFocus = '';               // 从看板「追踪」跳过来时待定位的 source::url
@@ -330,7 +342,9 @@ function positionMenu(menu, anchor, fixedWidth) {
 // 页面滚动时让已展开的菜单跟随锚点重新定位（锚点滚出视口才收起），
 // 而不是直接关闭，避免用户滚动列表时菜单意外消失
 function repositionMenus() {
-  document.querySelectorAll('.dd-menu.open').forEach((menu) => {
+  const menus = document.querySelectorAll('.dd-menu.open');
+  if (!menus.length) return;
+  menus.forEach((menu) => {
     const info = menuAnchors.get(menu);
     if (!info) return;
     const rect = info.anchor.getBoundingClientRect();
@@ -623,10 +637,34 @@ function initRanges() {
 // macOS 浮层滚动条：滚动时才显示。
 // scroll 事件不冒泡，但在捕获阶段会经过 document，所以一个捕获监听就能覆盖所有滚动容器；
 // 滚动中给该容器加 .is-scrolling（CSS 据此显示滑块），静止 700ms 后自动摘掉。
+// 同时在 body 上标记滚动中：滚动期间关闭吸顶毛玻璃和卡片过渡，并把看板重绘推迟到停止后。
 const scrollHideTimers = new WeakMap();
+let bodyScrollResetTimer = 0;
+let mainScrollNotified = false;
+
+function setMainScrolling(active) {
+  if (mainScrollNotified === active) return;
+  mainScrollNotified = active;
+  try {
+    if (window.netana && typeof window.netana.setUiScrolling === 'function') {
+      window.netana.setUiScrolling(active);
+    }
+  } catch (_err) {}
+}
 
 function initAutoHideScrollbars() {
   document.addEventListener('scroll', (event) => {
+    if (document.body) {
+      document.body.classList.add('is-scrolling');
+      setMainScrolling(true);
+      if (bodyScrollResetTimer) window.clearTimeout(bodyScrollResetTimer);
+      bodyScrollResetTimer = window.setTimeout(() => {
+        bodyScrollResetTimer = 0;
+        if (document.body) document.body.classList.remove('is-scrolling');
+        setMainScrolling(false);
+        flushDeferredDashboardRender();
+      }, 180);
+    }
     const node = event.target;
     if (!node || !node.classList) return;
     node.classList.add('is-scrolling');
@@ -636,7 +674,7 @@ function initAutoHideScrollbars() {
       node.classList.remove('is-scrolling');
       scrollHideTimers.delete(node);
     }, 700));
-  }, true);
+  }, { capture: true, passive: true });
 }
 
 // 红黄绿灯的符号显隐。
@@ -2094,7 +2132,22 @@ function notifyFirstPaint() {
 // 内容没变却整页重画一遍，看起来就是画面闪一下。
 let drawnDashboard = { head: '', board: '', trend: '', words: '', sources: '' };
 
+// 用户滚动期间不要把新数据、图表重绘和列表刷新塞进同一帧；
+// 先记下待重绘，等滚动停止（body.is-scrolling 摘掉）后再统一处理。
+let dashboardRenderPending = false;
+
+function flushDeferredDashboardRender() {
+  if (!dashboardRenderPending) return;
+  dashboardRenderPending = false;
+  if (currentPage === 'dashboard') renderDashboard();
+}
+
 function renderDashboard() {
+  if (document.body && document.body.classList.contains('is-scrolling')) {
+    dashboardRenderPending = true;
+    return;
+  }
+  dashboardRenderPending = false;
   const data = dashboard || {};
   const overview = data.overview || {};
   const sources = data.sources || [];
@@ -2681,6 +2734,7 @@ async function loadEvents() {
       if (listBox) {
         listBox.prepend(el('div', 'empty focus-miss',
           `没有找到「${focusMissed}」对应的事件：它可能刚退榜，或还没被聚成事件。下面是当前时间窗内的全部事件。`));
+        refreshEventVirtualOffset();
       }
       flashStatus('error', '该热点没有对应的事件');
     }
@@ -2691,9 +2745,97 @@ async function loadEvents() {
   }
 }
 
+function resetEventVirtual() {
+  eventVirtual.shown = [];
+  eventVirtual.indexByKey = new Map();
+  eventVirtual.offsetTop = 0;
+  eventVirtual.vlist = null;
+  eventVirtual.win = null;
+  eventVirtual.start = -1;
+  eventVirtual.end = -1;
+  if (eventVirtual.raf) {
+    window.cancelAnimationFrame(eventVirtual.raf);
+    eventVirtual.raf = 0;
+  }
+}
+
+function eventRowNode(event, index) {
+  const row = el('div', `row event-row-item${event.key === currentEventKey ? ' selected' : ''}`);
+  row.dataset.key = event.key;
+  row.appendChild(el('span', 'row-rank', String(index + 1).padStart(2, '0')));
+  const main = el('div', 'row-main');
+  main.appendChild(el('span', 'row-title', event.title || ''));
+  // 节点数 = 时间线里的事件个数（服务端按去重后的标题计）；
+  // 排名变动是这些节点的属性，单独列出，不重复计入节点数
+  const bits = [`${event.member_count} 个节点`, `${event.source_count} 平台`, event.phase || ''];
+  if (event.milestone_count) bits.push(`${event.milestone_count} 次排名变动`);
+  main.appendChild(el('div', 'row-meta', bits.filter(Boolean).join(' ｜ ')));
+  row.appendChild(main);
+  row.addEventListener('click', async () => {
+    const applied = await loadEventDetail(event.key);
+    if (!applied) return;        // 已经被后来点击的事件取代，别再回写旧选中项
+    updateEventRowSelection(event.key);
+    centerEventRow(event.key);   // 选中事件滚动到列表居中
+  });
+  return row;
+}
+
+function updateEventRowSelection(key) {
+  const box = $('#events-rows');
+  if (!box) return;
+  box.querySelectorAll('.event-row-item').forEach((row) => {
+    row.classList.toggle('selected', row.dataset.key === key);
+  });
+}
+
+function renderEventVirtualWindow(force = false) {
+  const box = $('#events-rows');
+  const st = eventVirtual;
+  if (!box || !st.vlist || !st.vlist.isConnected || !st.win || !st.shown.length) return;
+  if (force) {
+    st.start = -1;
+    st.end = -1;
+  }
+  const top = Math.max(0, box.scrollTop - st.offsetTop);
+  const viewport = box.clientHeight || EVENT_ROW_HEIGHT;
+  const start = Math.max(0, Math.floor(top / EVENT_ROW_HEIGHT) - EVENT_ROW_BUFFER);
+  const end = Math.min(
+    st.shown.length,
+    Math.ceil((top + viewport) / EVENT_ROW_HEIGHT) + EVENT_ROW_BUFFER,
+  );
+  if (!force && start === st.start && end === st.end) return;
+  st.start = start;
+  st.end = end;
+  st.win.style.transform = `translateY(${start * EVENT_ROW_HEIGHT}px)`;
+  const fragment = document.createDocumentFragment();
+  for (let index = start; index < end; index += 1) {
+    fragment.appendChild(eventRowNode(st.shown[index], index));
+  }
+  st.win.replaceChildren(fragment);
+}
+
+function scheduleEventVirtualRender() {
+  if (eventVirtual.raf) return;
+  eventVirtual.raf = window.requestAnimationFrame(() => {
+    eventVirtual.raf = 0;
+    renderEventVirtualWindow();
+  });
+}
+
+function refreshEventVirtualOffset() {
+  const box = $('#events-rows');
+  const st = eventVirtual;
+  if (!box || !st.vlist || !st.vlist.isConnected) return;
+  const boxRect = box.getBoundingClientRect();
+  const listRect = st.vlist.getBoundingClientRect();
+  st.offsetTop = listRect.top - boxRect.top + box.scrollTop;
+  renderEventVirtualWindow(true);
+}
+
 function renderEventsList() {
   const box = $('#events-rows');
   box.innerHTML = '';
+  resetEventVirtual();
   if (!events.length) {
     box.appendChild(el('div', 'empty', '当前时间窗里没有可追踪的事件'));
     return;
@@ -2711,45 +2853,32 @@ function renderEventsList() {
   // 用户显式改动时间窗 / 动态过滤 / 列表条数后会自动恢复按条数截断
   const limit = eventsRevealAll ? 0 : eventsLimit();
   const shown = limit > 0 ? matched.slice(0, limit) : matched;
-  shown.forEach((event, index) => {
-    const row = el('div', `row event-row-item${event.key === currentEventKey ? ' selected' : ''}`);
-    row.dataset.key = event.key;
-    row.appendChild(el('span', 'row-rank', String(index + 1).padStart(2, '0')));
-    const main = el('div', 'row-main');
-    main.appendChild(el('span', 'row-title', event.title || ''));
-    // 节点数 = 时间线里的事件个数（服务端按去重后的标题计）；
-    // 排名变动是这些节点的属性，单独列出，不重复计入节点数
-    const bits = [`${event.member_count} 个节点`, `${event.source_count} 平台`, event.phase || ''];
-    if (event.milestone_count) bits.push(`${event.milestone_count} 次排名变动`);
-    main.appendChild(el('div', 'row-meta', bits.filter(Boolean).join(' ｜ ')));
-    row.appendChild(main);
-    row.addEventListener('click', async () => {
-      const applied = await loadEventDetail(event.key);
-      if (!applied) return;        // 已经被后来点击的事件取代，别再回写旧选中项
-      renderEventsList();          // 更新选中高亮
-      centerEventRow(event.key);   // 选中事件滚动到列表居中
-    });
-    box.appendChild(row);
-  });
+  box.scrollTop = 0;
+  const vlist = el('div', 'events-vlist');
+  vlist.style.height = `${shown.length * EVENT_ROW_HEIGHT}px`;
+  const win = el('div', 'events-vlist-window');
+  vlist.appendChild(win);
+  box.appendChild(vlist);
+  eventVirtual.shown = shown;
+  eventVirtual.indexByKey = new Map(shown.map((event, index) => [event.key, index]));
+  eventVirtual.vlist = vlist;
+  eventVirtual.win = win;
+  const boxRect = box.getBoundingClientRect();
+  const listRect = vlist.getBoundingClientRect();
+  eventVirtual.offsetTop = listRect.top - boxRect.top + box.scrollTop;
+  renderEventVirtualWindow(true);
 }
 
 // 把事件列表滚动到使指定事件居中（点击选中 / 从看板追踪跳转都走这里）
 function centerEventRow(key) {
   const box = $('#events-rows');
   if (!box || !key) return;
-  const row = Array.from(box.children).find(
-    (node) => node.dataset && node.dataset.key === key);
-  if (!row) return;
-  // 目标行闪一下，让用户一眼看到被定位的那条
-  row.classList.remove('flash-target');
-  void row.offsetWidth;                 // 重启动画
-  row.classList.add('flash-target');
-  setTimeout(() => row.classList.remove('flash-target'), 1600);
-  const boxRect = box.getBoundingClientRect();
-  const rowRect = row.getBoundingClientRect();
+  const st = eventVirtual;
+  if (!st.shown.length || !st.indexByKey.has(key)) return;
+  const index = st.indexByKey.get(key);
   const target = Math.max(
     0,
-    box.scrollTop + (rowRect.top - boxRect.top) + rowRect.height / 2 - box.clientHeight / 2,
+    st.offsetTop + index * EVENT_ROW_HEIGHT + EVENT_ROW_HEIGHT / 2 - box.clientHeight / 2,
   );
   // 平滑滚动到居中位置（不支持 smooth 的环境退回瞬时滚动）
   if (typeof box.scrollTo === 'function') {
@@ -2757,6 +2886,28 @@ function centerEventRow(key) {
   } else {
     box.scrollTop = target;
   }
+  const flash = () => {
+    const row = Array.from(box.querySelectorAll('.event-row-item'))
+      .find((node) => node.dataset.key === key);
+    if (!row) return false;
+    // 目标行闪一下，让用户一眼看到被定位的那条
+    row.classList.remove('flash-target');
+    void row.offsetWidth;                 // 重启动画
+    row.classList.add('flash-target');
+    setTimeout(() => {
+      if (row.isConnected) row.classList.remove('flash-target');
+    }, 1600);
+    return true;
+  };
+  if (flash()) return;
+  // 目标行可能还在虚拟窗口外，等平滑滚动把它送进视口后再闪
+  let attempts = 0;
+  const tick = () => {
+    if (flash()) return;
+    attempts += 1;
+    if (attempts <= 120) window.requestAnimationFrame(tick);
+  };
+  window.requestAnimationFrame(tick);
 }
 
 // ---- 查相似事件抽屉 ----
@@ -4185,7 +4336,10 @@ function switchPage(name) {
   document.getElementById('sb-dash').classList.toggle('hidden', name !== 'dashboard');
   document.getElementById('sb-events').classList.toggle('hidden', name !== 'events');
 
-  if (name === 'events' && !events.length) loadEvents();
+  if (name === 'events') {
+    if (!events.length) loadEvents();
+    else scheduleEventVirtualRender();
+  }
   if (name === 'monitor') loadMonitor();
   if (name === 'admins') loadAdminPage();
   // 授权管理页开着时每 20 秒刷一次：别处改的勿扰/通知开关能及时反映到这张表上
@@ -7199,17 +7353,22 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // 自绘左侧栏下拉框（隐藏原生 select，改用圆角深色菜单）
-  ['source-select', 'scope-select', 'events-hours', 'events-limit', 'events-dynamic', 'src-mode-select', 'loc-mode-select', 'loc-server-conn', 'conn-mode', 'watermark-mode', 'dnd-mode', 'admin-add-role', 'admin-dev-role', 'append-select'].forEach(initDropdown);
+  ['source-select', 'scope-select', 'events-hours', 'events-limit', 'events-dynamic', 'src-mode-select', 'loc-server-conn', 'conn-mode', 'watermark-mode', 'dnd-mode', 'admin-add-role', 'admin-dev-role', 'append-select'].forEach(initDropdown);
   // 自绘日期 / 时间选择器（自定义事件时间线编辑用）
   initDatePicker();
   initTimePicker();
   // 菜单是 fixed 定位：滚动时跟随锚点重新定位（锚点滚出视口才收起），
   // 菜单内部滚动（长列表翻页）不触发；窗口缩放时同样重新定位
+  let menuRepositionRaf = 0;
   window.addEventListener('scroll', (event) => {
     const target = event.target;
     if (target && target.closest && target.closest('.dd-menu')) return;
-    repositionMenus();
-  }, true);
+    if (menuRepositionRaf) return;
+    menuRepositionRaf = window.requestAnimationFrame(() => {
+      menuRepositionRaf = 0;
+      repositionMenus();
+    });
+  }, { capture: true, passive: true });
   window.addEventListener('resize', repositionMenus);
 
   // 侧栏导航
@@ -7272,6 +7431,10 @@ document.addEventListener('DOMContentLoaded', () => {
   initAutoHideScrollbars();
 
   // 事件页控件
+  if ($('#events-rows')) {
+    $('#events-rows').addEventListener('scroll', scheduleEventVirtualRender, { passive: true });
+    window.addEventListener('resize', scheduleEventVirtualRender);
+  }
   $('#events-hours').addEventListener('change', () => {
     eventsRevealAll = false;
     loadEvents();

@@ -232,9 +232,9 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJson(file, value) {
+function writeJson(file, value, compact = false) {
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(value, null, compact ? undefined : 2), 'utf8');
   fs.renameSync(tmp, file);
 }
 
@@ -357,7 +357,8 @@ function readRemoteItems() {
 }
 
 function writeRemoteItems(items) {
-  writeJson(filePath('remote-items.json'), { items });
+  // 完整快照历史有几百 MB 级增长空间，落盘用紧凑 JSON，读写和启动解析都更省时
+  writeJson(filePath('remote-items.json'), { items }, true);
 }
 
 function clearRemoteData() {
@@ -384,6 +385,10 @@ function migrateRemoteSyncCoverage() {
 // 旧版本只缓存了当前热度，没有历史热度；事件追踪需要按原始热度画曲线。
 // 检测到爬虫来源的缓存没有 heatHistory 时，清一次该来源的缓存游标，重新拉取快照历史。
 function migrateRemoteHeatHistory() {
+  // 已经完成迁移就不再为了检查字段而解析整份远程历史；否则每次启动都会多扫一遍大文件
+  const marker = filePath('remote-heat-migration.json');
+  const done = readJson(marker, null);
+  if (done && Number(done.version) >= REMOTE_SYNC_COVERAGE_VERSION) return;
   const sources = readRemoteSources();
   const items = readRemoteItems();
   const crawlerIds = new Set(
@@ -391,28 +396,39 @@ function migrateRemoteHeatHistory() {
       .filter((source) => source.serverType === 'crawler' || source.serverType === 'origin')
       .map((source) => source.id)
   );
-  if (!crawlerIds.size) return;
+  if (!crawlerIds.size) {
+    writeJson(marker, {
+      version: REMOTE_SYNC_COVERAGE_VERSION,
+      migratedAt: new Date().toISOString(),
+    });
+    return;
+  }
   const stale = new Set();
   for (const item of items) {
     if (!crawlerIds.has(item.sourceId)) continue;
     if (!Object.prototype.hasOwnProperty.call(item, 'heatHistory')) stale.add(item.sourceId);
   }
-  if (!stale.size) return;
-  writeRemoteSources(sources.map((source) => (
-    stale.has(source.id)
-      ? {
-        ...source,
-        lastSeq: 0,
-        lastFetchAt: '',
-        lastSnapshotAt: '',
-        lastStatus: '',
-        lastError: '',
-        lastCount: 0,
-        historyGap: false,
-      }
-      : source
-  )));
-  writeRemoteItems(items.filter((item) => !stale.has(item.sourceId)));
+  if (stale.size) {
+    writeRemoteSources(sources.map((source) => (
+      stale.has(source.id)
+        ? {
+          ...source,
+          lastSeq: 0,
+          lastFetchAt: '',
+          lastSnapshotAt: '',
+          lastStatus: '',
+          lastError: '',
+          lastCount: 0,
+          historyGap: false,
+        }
+        : source
+    )));
+    writeRemoteItems(items.filter((item) => !stale.has(item.sourceId)));
+  }
+  writeJson(marker, {
+    version: REMOTE_SYNC_COVERAGE_VERSION,
+    migratedAt: new Date().toISOString(),
+  });
 }
 
 function readCustomEvents() {
@@ -1928,7 +1944,15 @@ async function manualServerSync(control) {
 }
 
 function backgroundSyncShouldYield(control) {
-  return !control && !!queuedManualSyncControl;
+  // 手动同步不打断；自动补历史在用户滚动时先让出主线程/磁盘，停下后再继续，
+  // 避免启动后一边补 30 天历史一边滚看板时卡在整份 remote-items 的读写上。
+  if (control) return false;
+  if (queuedManualSyncControl) return true;
+  if (rendererScrolling) {
+    backgroundSyncPausedForScroll = true;
+    return true;
+  }
+  return false;
 }
 
 function cleanupStaleFrpConfig() {
@@ -2017,7 +2041,29 @@ function publicSource(source) {
 }
 
 let notifyTimerPending = false;
+let rendererScrolling = false;
+let notifyPendingWhileScrolling = false;
+let backgroundSyncPausedForScroll = false;
+let scrollResumeTimer = null;
+
+function scheduleScrollSyncResume() {
+  if (scrollResumeTimer) clearTimeout(scrollResumeTimer);
+  scrollResumeTimer = setTimeout(() => {
+    scrollResumeTimer = null;
+    if (rendererScrolling) {
+      scheduleScrollSyncResume();
+      return;
+    }
+    if (currentDataMode() === 'server' && serverRuntime.phase === 'ready') {
+      ensureServerMode(false).catch(() => {});
+    }
+  }, 700);
+}
 function notifyUpdated() {
+  if (rendererScrolling) {
+    notifyPendingWhileScrolling = true;
+    return;
+  }
   if (notifyTimerPending) return;
   notifyTimerPending = true;
   notifyTimer = setTimeout(() => {
@@ -2493,6 +2539,29 @@ function registerIpc() {
   });
 
   ipcMain.handle('data:refresh', () => refreshAllData());
+
+  ipcMain.on('ui:scrolling', (_event, active) => {
+    const next = !!active;
+    if (next === rendererScrolling) return;
+    rendererScrolling = next;
+    if (next) {
+      if (notifyTimer) {
+        clearTimeout(notifyTimer);
+        notifyTimer = null;
+        notifyTimerPending = false;
+        notifyPendingWhileScrolling = true;
+      }
+      return;
+    }
+    if (notifyPendingWhileScrolling) {
+      notifyPendingWhileScrolling = false;
+      notifyUpdated();
+    }
+    if (backgroundSyncPausedForScroll) {
+      backgroundSyncPausedForScroll = false;
+      scheduleScrollSyncResume();
+    }
+  });
 
   ipcMain.handle('dashboard:get', () => dashboardPayload());
   ipcMain.handle('events:get', () => eventsPayload());
@@ -2998,6 +3067,13 @@ function createWindow() {
   const workArea = screen.getPrimaryDisplay().workAreaSize;
   rendererReady = false;
   windowShown = false;
+  rendererScrolling = false;
+  notifyPendingWhileScrolling = false;
+  backgroundSyncPausedForScroll = false;
+  if (scrollResumeTimer) {
+    clearTimeout(scrollResumeTimer);
+    scrollResumeTimer = null;
+  }
   mainWindow = new BrowserWindow({
     width: Math.min(1320, workArea.width),
     height: Math.min(900, workArea.height),
@@ -3042,6 +3118,9 @@ function createWindow() {
   });
   mainWindow.webContents.on('did-finish-load', () => {
     rendererReady = true;
+    rendererScrolling = false;
+    notifyPendingWhileScrolling = false;
+    backgroundSyncPausedForScroll = false;
     // 页面里的 onData 在 DOMContentLoaded 注册，did-finish-load 时已经就绪
     setTimeout(() => pushDashboard(), 80);
     // 兜底：即使首屏没画出来，也不能让窗口一直不显示
