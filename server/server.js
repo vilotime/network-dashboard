@@ -42,7 +42,7 @@ const ORIGIN_SOURCE_NAMES = {
   hupu: '虎扑',
 };
 const REFRESH_MINUTES = Math.max(5, Number(process.env.REFRESH_MINUTES || 30));
-const RETENTION_HOURS = Math.max(24, Number(process.env.RETENTION_HOURS || 24));
+const RETENTION_HOURS = Math.max(24, Number(process.env.RETENTION_HOURS || 720));
 const MAX_ITEMS_PER_SNAPSHOT = 500;
 const SOURCES_FILE = process.env.SOURCES_FILE || path.join(DIR, 'sources.json');
 const STATUS_FILE = process.env.STATUS_FILE || path.join(DIR, 'status.json');
@@ -510,7 +510,7 @@ function v1Meta() {
       version: String(require('../package.json').version || '1.0.0'),
       time: new Date().toISOString(),
     },
-    capabilities: ['sources', 'snapshots', 'snapshot-history'],
+    capabilities: ['sources', 'snapshots', 'snapshot-history', 'snapshot-window'],
     retention_hours: RETENTION_HOURS,
   };
 }
@@ -561,13 +561,28 @@ function v1Snapshots(sourceId, query) {
   if (afterSeq === null || limit === null || itemLimit === null) {
     return { error: { status: 400, code: 'bad_request', message: 'after_seq / limit / item_limit 参数不正确' } };
   }
+  const sinceRaw = query.get('since');
+  const untilRaw = query.get('until');
+  const sinceMs = sinceRaw ? Date.parse(sinceRaw) : null;
+  const untilMs = untilRaw ? Date.parse(untilRaw) : null;
+  if ((sinceRaw && !Number.isFinite(sinceMs)) || (untilRaw && !Number.isFinite(untilMs))) {
+    return { error: { status: 400, code: 'bad_request', message: 'since / until 不是有效时间' } };
+  }
   const historyDoc = ensureHistoriesForSources(config.sources);
   const ensured = ensureHistory(historyDoc.histories, source.id);
   const history = ensured.history;
   const pruned = pruneHistory(history, Date.now());
   if (pruned || ensured.changed) saveHistoryDoc(historyDoc);
   const bounds = historyBounds(history);
-  const candidates = history.snapshots.filter((snap) => Number(snap.seq) > afterSeq);
+  const candidates = history.snapshots.filter((snap) => {
+    if (Number(snap.seq) <= afterSeq) return false;
+    if (sinceMs === null && untilMs === null) return true;
+    const at = Date.parse(String(snap.snapshot_at || ''));
+    if (!Number.isFinite(at)) return false;
+    if (sinceMs !== null && at < sinceMs) return false;
+    if (untilMs !== null && at > untilMs) return false;
+    return true;
+  });
   const gap = afterSeq > 0 && bounds.oldestSeq > 0 && afterSeq + 1 < bounds.oldestSeq;
   const page = candidates.slice(0, limit);
   const snapshots = page.map((snap) => ({

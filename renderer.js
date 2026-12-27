@@ -1130,7 +1130,8 @@ function renderActiveSlots(id, pairs, bucketHours, options) {
   const active = (pairs || [])
     .map(([ts, value]) => ({ ts, value: Number(value) || 0 }))
     .filter((row) => row.value > 0)
-    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+    .slice(0, 10);
   if (!active.length) {
     const tip = el('div', 'empty', isHeat ? '暂无热度数据' : '暂无新增话题');
     tip.style.cssText = 'height:100%;display:flex;align-items:center;justify-content:center;';
@@ -1153,6 +1154,336 @@ function renderActiveSlots(id, pairs, bucketHours, options) {
     list.appendChild(item);
   }
   node.appendChild(list);
+}
+
+// 本地模式：近 7 天环形周视图。日期沿圆周排列，6 小时时段由内圈到外圈。
+function renderWeeklyRing(id, pairs, bucketHours, options) {
+  const node = clearChartForCustom(id);
+  if (!node) return;
+  const isHeat = !!(options && options.kind === 'heat');
+  const step = Number(bucketHours) || 6;
+  const bands = Math.max(1, Math.round(24 / step));
+  const parseLocal = (text) => {
+    const m = String(text || '').match(
+      /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/
+    );
+    if (!m) return null;
+    const d = new Date(
+      Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+      Number(m[4]), Number(m[5]), Number(m[6] || 0)
+    );
+    return Number.isFinite(d.getTime()) ? d : null;
+  };
+  const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const endParsed = parseLocal(options && options.endTs) || new Date();
+  const endDate = new Date(endParsed.getFullYear(), endParsed.getMonth(), endParsed.getDate());
+  const days = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(endDate);
+    d.setDate(endDate.getDate() - offset);
+    days.push(d);
+  }
+  const dayByKey = new Map(days.map((d) => [dateKey(d), d]));
+  const cells = new Map(days.map((d) => [dateKey(d), new Map()]));
+  let hasValue = false;
+  for (const pair of pairs || []) {
+    const d = parseLocal(pair[0]);
+    if (!d) continue;
+    const key = dateKey(d);
+    if (!dayByKey.has(key)) continue;
+    const slot = Math.floor(d.getHours() / step);
+    if (slot < 0 || slot >= bands) continue;
+    const value = Number(pair[1]) || 0;
+    if (value > 0) hasValue = true;
+    cells.get(key).set(slot, value);
+  }
+  if (!hasValue) {
+    const tip = el('div', 'empty', isHeat ? '暂无热度数据' : '暂无新增话题');
+    tip.style.cssText = 'height:100%;display:flex;align-items:center;justify-content:center;';
+    node.appendChild(tip);
+    return;
+  }
+
+  const positive = [];
+  for (const dayCells of cells.values()) {
+    for (const value of dayCells.values()) if (value > 0) positive.push(value);
+  }
+  const max = Math.max(...positive);
+  const min = Math.min(...positive);
+  const rgb = isHeat ? '103,232,249' : '74,222,128';
+  const weekday = '日一二三四五六';
+  const pad = (n) => String(n).padStart(2, '0');
+  const slotLabel = (slot) => {
+    const start = pad(slot * step);
+    const end = pad(slot * step + step);
+    return `${start}:00–${end}:00`;
+  };
+
+  const wrapper = el('div', 'ring-wrap');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'ring-svg');
+  svg.setAttribute('viewBox', '0 0 400 340');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${isHeat ? '平均热度' : '新上榜话题数'}环形周视图`);
+  wrapper.appendChild(svg);
+
+  const cx = 200;
+  const cy = 170;
+  const inner = 44;
+  const outer = 130;
+  const bandWidth = (outer - inner) / bands;
+  // 固定周一在上方，一周的 7 个位置保持稳定；区间日期放在中心。
+  const weekdayOrder = [1, 2, 3, 4, 5, 6, 0];
+  const dayByWeekday = new Map(days.map((d) => [d.getDay(), d]));
+  const displayDays = weekdayOrder.map((weekdayIndex) => dayByWeekday.get(weekdayIndex)).filter(Boolean);
+  const span = 360 / displayDays.length;
+  const gap = 2.2;
+  const todayKey = dateKey(endDate);
+  const point = (radius, angle) => {
+    const rad = angle * Math.PI / 180;
+    return { x: cx + radius * Math.sin(rad), y: cy - radius * Math.cos(rad) };
+  };
+  const sector = (innerRadius, outerRadius, start, end) => {
+    const outerStart = point(outerRadius, start);
+    const outerEnd = point(outerRadius, end);
+    const innerEnd = point(innerRadius, end);
+    const innerStart = point(innerRadius, start);
+    const large = end - start > 180 ? 1 : 0;
+    return `M ${outerStart.x.toFixed(2)} ${outerStart.y.toFixed(2)} `
+      + `A ${outerRadius} ${outerRadius} 0 ${large} 1 ${outerEnd.x.toFixed(2)} ${outerEnd.y.toFixed(2)} `
+      + `L ${innerEnd.x.toFixed(2)} ${innerEnd.y.toFixed(2)} `
+      + `A ${innerRadius} ${innerRadius} 0 ${large} 0 ${innerStart.x.toFixed(2)} ${innerStart.y.toFixed(2)} Z`;
+  };
+
+  const tip = el('div', 'ring-tip');
+  wrapper.appendChild(tip);
+  const positionTip = (event) => {
+    const rect = wrapper.getBoundingClientRect();
+    let x = event.clientX - rect.left + 12;
+    let y = event.clientY - rect.top + 12;
+    const width = tip.offsetWidth;
+    const height = tip.offsetHeight;
+    if (x + width > rect.width - 4) x = event.clientX - rect.left - width - 12;
+    if (y + height > rect.height - 4) y = event.clientY - rect.top - height - 12;
+    tip.style.left = `${Math.max(4, x)}px`;
+    tip.style.top = `${Math.max(4, y)}px`;
+  };
+
+  for (let dayIndexValue = 0; dayIndexValue < displayDays.length; dayIndexValue += 1) {
+    const day = displayDays[dayIndexValue];
+    const centerAngle = dayIndexValue * span;
+    const startBase = centerAngle - span / 2 + gap / 2;
+    const endBase = centerAngle + span / 2 - gap / 2;
+    const dayKey = dateKey(day);
+    const dayCells = cells.get(dayKey) || new Map();
+    for (let band = 0; band < bands; band += 1) {
+      const value = dayCells.get(band) || 0;
+      const innerRadius = inner + band * bandWidth;
+      const outerRadius = inner + (band + 1) * bandWidth;
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', sector(innerRadius, outerRadius, startBase, endBase));
+      path.setAttribute('class', 'ring-cell');
+      if (value > 0) {
+        let ratio;
+        if (isHeat) ratio = max === min ? 0.82 : (value - min) / (max - min);
+        else ratio = value / max;
+        ratio = Math.max(0, Math.min(1, ratio));
+        path.setAttribute('fill', `rgb(${rgb})`);
+        path.setAttribute('fill-opacity', (0.22 + ratio * 0.76).toFixed(3));
+      } else {
+        path.setAttribute('fill', '#1e1e22');
+        path.setAttribute('fill-opacity', '1');
+      }
+      const dateText = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())} 周${weekday[day.getDay()]}`;
+      const timeText = slotLabel(band);
+      const valueText = value > 0
+        ? `${isHeat ? '平均热度' : '新上榜话题数'}：${Math.round(value).toLocaleString('zh-CN')}`
+        : (isHeat ? '无热度数据' : '新上榜话题数：0');
+      const showTip = (event) => {
+        tip.textContent = `${dateText}\n${timeText}\n${valueText}`;
+        tip.classList.add('show');
+        positionTip(event);
+      };
+      path.addEventListener('pointerenter', showTip);
+      path.addEventListener('pointermove', positionTip);
+      path.addEventListener('pointerleave', () => tip.classList.remove('show'));
+      svg.appendChild(path);
+    }
+
+    const labelPoint = point(outer + 22, centerAngle);
+    const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    label.setAttribute('class', `ring-day-label${dayKey === todayKey ? ' is-today' : ''}`);
+    label.setAttribute('x', labelPoint.x.toFixed(2));
+    label.setAttribute('y', labelPoint.y.toFixed(2));
+    label.textContent = dayKey === todayKey ? '今天' : `周${weekday[day.getDay()]}`;
+    svg.appendChild(label);
+  }
+
+  const centerTitle = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  centerTitle.setAttribute('class', 'ring-center-label');
+  centerTitle.setAttribute('x', String(cx));
+  centerTitle.setAttribute('y', String(cy - 4));
+  centerTitle.textContent = '近7天';
+  svg.appendChild(centerTitle);
+  const centerRange = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  centerRange.setAttribute('class', 'ring-center-range');
+  centerRange.setAttribute('x', String(cx));
+  centerRange.setAttribute('y', String(cy + 14));
+  centerRange.textContent = `${pad(days[0].getMonth() + 1)}-${pad(days[0].getDate())} – ${pad(days[6].getMonth() + 1)}-${pad(days[6].getDate())}`;
+  svg.appendChild(centerRange);
+
+  const legendLabels = [];
+  for (let band = 0; band < bands; band += 1) {
+    const start = pad(band * step);
+    const end = pad(band * step + step);
+    legendLabels.push(`${start}–${end}`);
+  }
+  const legend = el('div', 'ring-legend', `内圈 → 外圈：${legendLabels.join(' / ')} · 越亮数值越大`);
+  wrapper.appendChild(legend);
+  node.appendChild(wrapper);
+}
+
+// 本地模式：和高频词一致的水平条形图，按时间从新到旧列出最新 10 个活跃时段。
+function renderTimelineBars(id, pairs, options) {
+  const isHeat = !!(options && options.kind === 'heat');
+  const active = (pairs || [])
+    .map(([ts, value]) => {
+      const text = String(ts || '');
+      const label = text.length >= 16
+        ? `${text.slice(5, 10)} ${text.slice(11, 13)}时`
+        : text;
+      return { word: label, count: Number(value) || 0, ts: text };
+    })
+    .filter((row) => row.count > 0)
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+    .slice(0, 10);
+  barChart(id, active, isHeat ? '#67e8f9' : '#4ade80');
+}
+
+// 本地模式：近 7 天活跃时间轴条带。横轴是日期，纵轴是 6 小时时段。
+function renderTimelineStrip(id, pairs, bucketHours, options) {
+  const node = clearChartForCustom(id);
+  if (!node) return;
+  const isHeat = !!(options && options.kind === 'heat');
+  const step = Number(bucketHours) || 6;
+  const bands = Math.max(1, Math.round(24 / step));
+  const parseLocal = (text) => {
+    const m = String(text || '').match(
+      /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/
+    );
+    if (!m) return null;
+    const d = new Date(
+      Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+      Number(m[4]), Number(m[5]), Number(m[6] || 0)
+    );
+    return Number.isFinite(d.getTime()) ? d : null;
+  };
+  const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const endParsed = parseLocal(options && options.endTs) || new Date();
+  const endDate = new Date(endParsed.getFullYear(), endParsed.getMonth(), endParsed.getDate());
+  const days = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(endDate);
+    d.setDate(endDate.getDate() - offset);
+    days.push(d);
+  }
+  const dayKeys = days.map(dateKey);
+  const cells = new Map(days.map((d) => [dateKey(d), new Map()]));
+  let hasValue = false;
+  for (const pair of pairs || []) {
+    const d = parseLocal(pair[0]);
+    if (!d) continue;
+    const key = dateKey(d);
+    if (!cells.has(key)) continue;
+    const band = Math.floor(d.getHours() / step);
+    if (band < 0 || band >= bands) continue;
+    const value = Number(pair[1]) || 0;
+    if (value > 0) hasValue = true;
+    cells.get(key).set(band, value);
+  }
+  if (!hasValue) {
+    const tip = el('div', 'empty', isHeat ? '暂无热度数据' : '暂无新增话题');
+    tip.style.cssText = 'height:100%;display:flex;align-items:center;justify-content:center;';
+    node.appendChild(tip);
+    return;
+  }
+  const positive = [];
+  for (const dayCells of cells.values()) {
+    for (const value of dayCells.values()) if (value > 0) positive.push(value);
+  }
+  const max = Math.max(...positive);
+  const min = Math.min(...positive);
+  const rgb = isHeat ? '103,232,249' : '74,222,128';
+  const weekday = '日一二三四五六';
+  const pad = (n) => String(n).padStart(2, '0');
+  const slotText = (band) => `${pad(band * step)}–${pad(band * step + step)}`;
+  const slotTime = (band) => `${pad(band * step)}:00–${pad(band * step + step)}:00`;
+  const todayKey = dateKey(endDate);
+
+  const wrapper = el('div', 'strip-wrap');
+  const grid = el('div', 'strip-grid');
+  grid.style.gridTemplateRows = `34px repeat(${bands}, minmax(0, 1fr))`;
+  grid.style.gridTemplateColumns = `48px repeat(7, minmax(0, 1fr))`;
+  grid.appendChild(el('div', 'strip-corner'));
+
+  for (const day of days) {
+    const key = dateKey(day);
+    const head = el('div', key === todayKey ? 'strip-day is-today' : 'strip-day');
+    head.appendChild(el('span', 'strip-day-name', key === todayKey ? '今天' : `周${weekday[day.getDay()]}`));
+    head.appendChild(el('span', 'strip-day-date', `${pad(day.getMonth() + 1)}-${pad(day.getDate())}`));
+    grid.appendChild(head);
+  }
+
+  const tip = el('div', 'strip-tip');
+  wrapper.appendChild(grid);
+  wrapper.appendChild(tip);
+  const positionTip = (event) => {
+    const rect = wrapper.getBoundingClientRect();
+    let x = event.clientX - rect.left + 12;
+    let y = event.clientY - rect.top + 12;
+    const width = tip.offsetWidth;
+    const height = tip.offsetHeight;
+    if (x + width > rect.width - 4) x = event.clientX - rect.left - width - 12;
+    if (y + height > rect.height - 4) y = event.clientY - rect.top - height - 12;
+    tip.style.left = `${Math.max(4, x)}px`;
+    tip.style.top = `${Math.max(4, y)}px`;
+  };
+
+  for (let band = 0; band < bands; band += 1) {
+    grid.appendChild(el('div', 'strip-time', slotText(band)));
+    for (const day of days) {
+      const key = dateKey(day);
+      const dayCells = cells.get(key) || new Map();
+      const value = dayCells.get(band) || 0;
+      const cell = el('div', value > 0 ? 'strip-cell' : 'strip-cell is-empty');
+      if (value > 0) {
+        let ratio;
+        if (isHeat) ratio = max === min ? 0.82 : (value - min) / (max - min);
+        else ratio = value / max;
+        ratio = Math.max(0, Math.min(1, ratio));
+        const alpha = 0.22 + ratio * 0.76;
+        cell.style.background = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+        cell.style.color = alpha >= 0.55 ? '#07110c' : '#e8e8ec';
+        cell.textContent = Math.round(value).toLocaleString('zh-CN');
+      }
+      const dateText = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())} 周${weekday[day.getDay()]}`;
+      const valueText = value > 0
+        ? `${isHeat ? '平均热度' : '新上榜话题数'}：${Math.round(value).toLocaleString('zh-CN')}`
+        : (isHeat ? '无热度数据' : '新上榜话题数：0');
+      const showTip = (event) => {
+        tip.textContent = `${dateText}\n${slotTime(band)}\n${valueText}`;
+        tip.classList.add('show');
+        positionTip(event);
+      };
+      cell.addEventListener('pointerenter', showTip);
+      cell.addEventListener('pointermove', positionTip);
+      cell.addEventListener('pointerleave', () => tip.classList.remove('show'));
+      grid.appendChild(cell);
+    }
+  }
+
+  wrapper.appendChild(el('div', 'strip-legend', '每格为 6 小时 · 颜色越亮数值越大'));
+  node.appendChild(wrapper);
 }
 
 // 本地「新上榜话题数」河流图（ThemeRiver）：横轴时间，按来源堆叠成流带。
@@ -1968,9 +2299,9 @@ function renderTrend(trend) {
   const heat = (trend.heat || []).map((p) => [p.ts, p.avg_heat]);
   const localTrend = Number(trend.bucket_hours) > 1;
   if (localTrend) {
-    // 本地新上榜话题数和平均热度都用活跃时段列表；平均热度用蓝色区分。
-    renderActiveSlots('chart-new', points, trend.bucket_hours);
-    renderActiveSlots('chart-heat', heat, trend.bucket_hours, { kind: 'heat' });
+    // 本地新上榜话题数和平均热度都用和高频词一样的水平条形图；平均热度用蓝色区分。
+    renderTimelineBars('chart-new', points);
+    renderTimelineBars('chart-heat', heat, { kind: 'heat' });
     return;
   }
   // 服务器模式保持原版折线图，不做柱状和移动平均。

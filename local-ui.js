@@ -60,12 +60,108 @@
     return raw.replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, '');
   }
 
+  let serverSyncModalActive = false;
+  let serverSyncCloseTimer = 0;
+
+  function openServerSyncModal() {
+    const mask = byId('server-sync-mask');
+    const modal = byId('server-sync-modal');
+    if (!mask || !modal) return;
+    if (serverSyncCloseTimer) {
+      window.clearTimeout(serverSyncCloseTimer);
+      serverSyncCloseTimer = 0;
+    }
+    serverSyncModalActive = true;
+    const label = byId('server-sync-label');
+    const fill = byId('server-sync-fill');
+    const percent = byId('server-sync-percent');
+    const cancel = byId('server-sync-cancel');
+    if (label) label.textContent = '正在准备拉取…';
+    if (fill) fill.style.width = '0%';
+    if (percent) percent.textContent = '0%';
+    if (cancel) {
+      cancel.disabled = false;
+      cancel.textContent = '取消';
+    }
+    mask.hidden = false;
+    modal.hidden = false;
+    void modal.offsetWidth;
+    mask.classList.add('open');
+    modal.classList.add('open');
+  }
+
+  function closeServerSyncModal() {
+    if (!serverSyncModalActive) return;
+    serverSyncModalActive = false;
+    const mask = byId('server-sync-mask');
+    const modal = byId('server-sync-modal');
+    if (!mask || !modal) return;
+    mask.classList.remove('open');
+    modal.classList.remove('open');
+    serverSyncCloseTimer = window.setTimeout(() => {
+      mask.hidden = true;
+      modal.hidden = true;
+      serverSyncCloseTimer = 0;
+    }, 200);
+  }
+
+  function updateServerSyncProgress(payload) {
+    if (!serverSyncModalActive) return;
+    const data = payload || {};
+    const label = byId('server-sync-label');
+    const fill = byId('server-sync-fill');
+    const percent = byId('server-sync-percent');
+    const cancel = byId('server-sync-cancel');
+    const value = Math.max(0, Math.min(100, Number(data.percent) || 0));
+    if (label && data.label) label.textContent = String(data.label);
+    if (fill) fill.style.width = `${value}%`;
+    if (percent) percent.textContent = `${Math.round(value)}%`;
+    if (data.canceling || data.canceled) {
+      if (cancel) {
+        cancel.disabled = true;
+        cancel.textContent = data.canceled ? '已取消' : '正在取消…';
+      }
+    }
+  }
+
+  function bindServerSyncModal() {
+    const cancel = byId('server-sync-cancel');
+    if (cancel) {
+      cancel.addEventListener('click', async () => {
+        const apiRef = api();
+        if (!apiRef || !apiRef.server || typeof apiRef.server.cancelSync !== 'function') return;
+        cancel.disabled = true;
+        cancel.textContent = '正在取消…';
+        const label = byId('server-sync-label');
+        if (label) label.textContent = '正在取消…';
+        try {
+          const result = await apiRef.server.cancelSync();
+          if (result && result.ok === false && label) label.textContent = '同步已完成';
+        } catch (err) {
+          if (label) label.textContent = '取消失败';
+          showHintPopup(`取消失败：${errText(err)}`);
+        }
+      });
+    }
+    const apiRef = api();
+    if (apiRef && apiRef.server && typeof apiRef.server.onSyncProgress === 'function') {
+      apiRef.server.onSyncProgress((payload) => updateServerSyncProgress(payload));
+    }
+  }
+
   function fmtTime(value) {
     if (!value) return '—';
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return String(value);
     const pad = (n) => String(n).padStart(2, '0');
     return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function retentionLabel(hours) {
+    const value = Number(hours);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    if (value >= 24 && value % 24 === 0) return `服务器保留 ${value / 24} 天`;
+    return `服务器保留 ${value} 小时`;
   }
 
   function api() {
@@ -79,7 +175,6 @@
   let pendingSourceDelete = null;
   let dataMode = 'local';
   let serverState = null;
-  let lastServerError = '';
 
   function sourceStatusTag(source) {
     let cls = 'off';
@@ -506,6 +601,30 @@
         }
       });
     }
+    const serverSync = byId('src-server-sync');
+    if (serverSync) {
+      serverSync.addEventListener('click', async () => {
+        const apiRef = api();
+        if (!apiRef || !apiRef.server || !apiRef.server.sync) return;
+        const oldText = serverSync.textContent;
+        serverSync.disabled = true;
+        serverSync.textContent = '刷新中…';
+        openServerSyncModal();
+        try {
+          const data = await apiRef.server.sync();
+          if (data) {
+            renderRemoteSources(data);
+            setServerStatus(data);
+          }
+        } catch (err) {
+          showHintPopup(`刷新失败：${errText(err)}`);
+        } finally {
+          closeServerSyncModal();
+          serverSync.disabled = false;
+          serverSync.textContent = oldText;
+        }
+      });
+    }
     window.__loadSourcesPage = loadSourcesPage;
     resetSourceForm();
   }
@@ -633,7 +752,8 @@
     if (phase === 'ready') {
       const name = status.serverName ? ` · ${status.serverName}` : '';
       const count = Array.isArray(data.sources) ? data.sources.length : 0;
-      return `已连接${name} · ${count} 个来源`;
+      const retention = retentionLabel(status.retentionHours);
+      return `已连接${name}${retention ? ` · ${retention}` : ''} · ${count} 个来源`;
     }
     return data && data.configReady ? '等待连接' : '未配置';
   }
@@ -744,17 +864,14 @@
       } else if (provider.phase === 'ready') {
         const name = provider.serverName ? ` · ${provider.serverName}` : '';
         const protocol = provider.protocol ? ` · 协议 v${provider.protocol}` : '';
-        text = `已连接${name}${protocol}`;
+        const retention = retentionLabel(provider.retentionHours);
+        text = `已连接${name}${protocol}${retention ? ` · ${retention}` : ''}`;
       } else {
         text = data.configReady ? '等待连接' : '未配置';
       }
     }
     status.textContent = text;
     status.title = error;
-    if (mode === 'server' && error && error !== lastServerError) {
-      showHintPopup(`服务器连接失败：${error}`);
-    }
-    lastServerError = mode === 'server' ? error : '';
   }
 
   async function refreshServerView(fillFields) {
@@ -991,6 +1108,7 @@
 
   whenReady(() => {
     bindSourcePage();
+    bindServerSyncModal();
     bindSettingsPage();
     bindUpdates();
     bindModeSwitches();

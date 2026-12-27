@@ -27,7 +27,6 @@ if (process.env.NETANA_PROFILE_DIR) {
 }
 const fs = require('fs');
 const crypto = require('crypto');
-const os = require('os');
 const { fetchFeed, validateUrl } = require('./lib/rss');
 const { buildDashboard, buildEvents, normalizeTitle } = require('./lib/topics');
 const compat = require('./lib/compat-api');
@@ -35,16 +34,22 @@ const eventEngine = require('./lib/event-engine');
 const llmEngine = require('./lib/llm');
 const remoteApi = require('./lib/remote');
 
+const HOUR = 3600 * 1000;
 const MIN_INTERVAL = 5;
 const MAX_INTERVAL = 1440;
 const MAX_ITEMS_PER_SOURCE = 300;
 // 每次拉取给命中的条目记一条快照：原版事件聚簇用名次变化做里程碑/阶段判断。
-const MAX_HISTORY_AGE_MS = 30 * 24 * 3600 * 1000;
-const MAX_HISTORY_ENTRIES = 400;
+const MAX_HISTORY_AGE_MS = 31 * 24 * 3600 * 1000;
+const MAX_HISTORY_ENTRIES = 9000;
 
 // 服务器模式（自建服务器数据源）
-const REMOTE_MAX_ITEMS_PER_SOURCE = 300;
+const REMOTE_SNAPSHOT_ITEM_LIMIT = 500;
+const REMOTE_SYNC_COVERAGE_VERSION = 2;
 const REMOTE_HISTORY_PAGE_SIZE = 50;
+const REMOTE_BACKFILL_WINDOW_HOURS = 12;
+const REMOTE_WINDOW_PAGE_LIMIT = 200;
+// 本地保留至少覆盖事件页最大的 720 小时窗口；超出窗口的条目才丢弃。
+const REMOTE_ITEM_MAX_AGE_MS = 31 * 24 * 3600 * 1000;
 const REMOTE_SOURCES_REFRESH_MS = 5 * 60 * 1000;
 const FRP_START_TIMEOUT_MS = 15000;
 
@@ -161,7 +166,43 @@ let serverRuntime = {
   generation: 0,
 };
 let remoteOperationPromise = Promise.resolve();
+let activeServerSyncControl = null;
+let queuedManualSyncControl = null;
+let serverReconnectTimer = null;
+let serverReconnectAttempt = 0;
+const SERVER_RECONNECT_DELAYS = [1200, 2500, 5000, 10000, 20000, 30000];
 const temporaryFrpcProcs = new Set();
+
+function clearServerReconnectTimer() {
+  if (serverReconnectTimer) {
+    clearTimeout(serverReconnectTimer);
+    serverReconnectTimer = null;
+  }
+}
+
+function resetServerReconnect() {
+  clearServerReconnectTimer();
+  serverReconnectAttempt = 0;
+}
+
+function scheduleServerReconnect() {
+  if (currentDataMode() !== 'server' || serverReconnectTimer) return;
+  const delay = SERVER_RECONNECT_DELAYS[
+    Math.min(serverReconnectAttempt, SERVER_RECONNECT_DELAYS.length - 1)
+  ];
+  serverReconnectAttempt += 1;
+  // 启动阶段偶尔会遇到 frp / 网络还没就绪。前几次失败先保持“正在连接”，
+  // 并自动重试，避免刚进应用就弹“服务器连接失败”。
+  if (serverRuntime.phase === 'error' && serverReconnectAttempt <= 3) {
+    serverRuntime.phase = 'connecting';
+  }
+  serverReconnectTimer = setTimeout(() => {
+    serverReconnectTimer = null;
+    if (currentDataMode() !== 'server') return;
+    if (serverRuntime.phase === 'ready') return;
+    ensureServerMode(true).catch(() => {});
+  }, delay);
+}
 
 // ---------------------------------------------------------------------------
 // 本地文件读写
@@ -315,6 +356,22 @@ function writeRemoteItems(items) {
 function clearRemoteData() {
   writeRemoteSources([]);
   writeRemoteItems([]);
+}
+
+// 旧版本每个快照只请求 300 条、并按 300 条裁剪本地条目，无法支持
+// “在时间区间内完整计算”的图表。升级后清空一次远程数据，重新从服务器
+// 下载保留窗口内的全部快照；本地模式和自定义事件不受影响。
+function migrateRemoteSyncCoverage() {
+  const marker = filePath('remote-sync-coverage.json');
+  const doc = readJson(marker, null);
+  if (doc && Number(doc.version) >= REMOTE_SYNC_COVERAGE_VERSION) return;
+  const hadRemoteData = readRemoteSources().length > 0 || readRemoteItems().length > 0;
+  if (hadRemoteData) clearRemoteData();
+  removeFileQuietly(filePath('origin-chart-cache.json'));
+  writeJson(marker, {
+    version: REMOTE_SYNC_COVERAGE_VERSION,
+    migratedAt: new Date().toISOString(),
+  });
 }
 
 // 旧版本只缓存了当前热度，没有历史热度；事件追踪需要按原始热度画曲线。
@@ -499,389 +556,9 @@ function serverTokenOf(server) {
 }
 
 // ---------------------------------------------------------------------------
-// 服务器模式图表：只接原版 network-ana-desktop 的服务器图表接口。
-// 不修改服务器，只复用原版客户端已经获得授权的设备码去读取 /api/trend、
-// /api/events、/api/event 等图表数据；其它页面数据仍然走新版本地逻辑。
+// 服务器模式只同步来源与快照；看板、趋势、事件和词频全部在本地计算。
+// 不读取旧版客户端授权，也不请求服务器的图表或分析接口。
 // ---------------------------------------------------------------------------
-const LEGACY_ORIGIN_APP_NAME = 'network-ana-desktop';
-const LEGACY_DEVICE_CODE_SALT = 'network-ana/device-code/v1';
-const LEGACY_DEVICE_CODE_RE = /^[a-z0-9]{16,64}$/;
-let legacyOriginAuthCache;
-
-function decryptLegacyDeviceCode(blob, legacyUserDataDir) {
-  const text = String(blob || '');
-  if (!text.startsWith('v3.')) return '';
-  try {
-    const [, ivB64, tagB64, dataB64] = text.split('.');
-    const material = [
-      process.env.COMPUTERNAME || os.hostname() || '',
-      legacyUserDataDir || '',
-      LEGACY_DEVICE_CODE_SALT,
-    ].join('|');
-    const key = crypto.scryptSync(material, LEGACY_DEVICE_CODE_SALT, 32);
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm', key, Buffer.from(ivB64, 'base64')
-    );
-    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-    return Buffer.concat([
-      decipher.update(Buffer.from(dataB64, 'base64')),
-      decipher.final(),
-    ]).toString('utf8');
-  } catch (_err) {
-    return '';
-  }
-}
-
-function readLegacyOriginAuth() {
-  if (legacyOriginAuthCache !== undefined) return legacyOriginAuthCache;
-  const envCode = String(process.env.NETANA_ORIGIN_DEVICE_CODE || '').trim().toLowerCase();
-  if (LEGACY_DEVICE_CODE_RE.test(envCode)) {
-    legacyOriginAuthCache = { deviceCode: envCode, accessToken: '' };
-    return legacyOriginAuthCache;
-  }
-  let legacyDir = '';
-  try {
-    legacyDir = path.join(app.getPath('appData'), LEGACY_ORIGIN_APP_NAME);
-    const raw = fs.readFileSync(path.join(legacyDir, 'settings.json'), 'utf8')
-      .replace(/^\uFEFF/, '');
-    const doc = JSON.parse(raw);
-    let deviceCode = '';
-    if (doc && Number(doc.deviceCodeVersion) === 3) {
-      deviceCode = doc.deviceCodeEnc
-        ? decryptLegacyDeviceCode(doc.deviceCodeEnc, legacyDir)
-        : String(doc.deviceCode || '');
-    }
-    if (!LEGACY_DEVICE_CODE_RE.test(String(deviceCode || '').toLowerCase())) deviceCode = '';
-    legacyOriginAuthCache = {
-      deviceCode: String(deviceCode || '').toLowerCase(),
-      accessToken: String((doc && doc.accessToken) || ''),
-    };
-  } catch (_err) {
-    legacyOriginAuthCache = { deviceCode: '', accessToken: '' };
-  }
-  return legacyOriginAuthCache;
-}
-
-function legacyOriginHeaders() {
-  const auth = readLegacyOriginAuth();
-  if (!auth.deviceCode) return null;
-  const settings = readSettings();
-  const token = serverTokenOf(settings.server) || auth.accessToken;
-  const headers = {
-    Accept: 'application/json',
-    'X-Device-Code': auth.deviceCode,
-    'X-Netana-Version': app.getVersion(),
-    'X-Netana-Ui': 'open',
-    'User-Agent': 'network-dashboard/chart-original',
-  };
-  if (token) headers['X-Access-Token'] = token;
-  return headers;
-}
-
-function originSourceCode(value) {
-  const text = String(value || '').trim();
-  if (!text) return '';
-  const sources = readRemoteSources();
-  const hit = sources.find((source) => (
-    String(source.id || '') === text || String(source.name || '') === text
-  ));
-  return hit ? String(hit.id || text) : text;
-}
-
-function mapOriginSourceParam(url) {
-  if (!url.searchParams.has('source')) return;
-  const mapped = originSourceCode(url.searchParams.get('source'));
-  if (mapped) url.searchParams.set('source', mapped);
-}
-
-function mapOriginTopicParam(url) {
-  const topic = String(url.searchParams.get('topic') || '');
-  const sep = topic.indexOf('::');
-  if (sep <= 0) return;
-  const mapped = originSourceCode(topic.slice(0, sep));
-  if (mapped) url.searchParams.set('topic', mapped + topic.slice(sep));
-}
-
-async function requestLegacyOriginJson(pathname) {
-  const headers = legacyOriginHeaders();
-  if (!headers) return null;
-  if (!serverRuntime.base) await ensureServerMode(false);
-  if (!serverRuntime.base) throw new Error('服务器尚未连接');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  try {
-    const url = String(serverRuntime.base).replace(/\/+$/, '') + pathname;
-    const response = await fetch(url, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: controller.signal,
-    });
-    if (response.status >= 300 && response.status < 400) {
-      throw new Error('服务器返回重定向；为避免设备标识泄露，已拒绝');
-    }
-    const raw = await response.text();
-    let body = null;
-    try { body = raw ? JSON.parse(raw) : null; } catch (_err) { /* maybe text */ }
-    if (!response.ok) {
-      const detail = body && body.error;
-      const message = typeof detail === 'string'
-        ? detail
-        : (detail && (detail.message || detail.code)) || '';
-      if (response.status === 401) throw new Error('服务器访问令牌无效');
-      if (response.status === 426) throw new Error('原版服务器版本要求不匹配');
-      if (response.status === 429) throw new Error('服务器请求过于频繁，请稍后重试');
-      throw new Error(message || `服务器返回 HTTP ${response.status}`);
-    }
-    if (!body || typeof body !== 'object') throw new Error('服务器返回内容不是 JSON 对象');
-    return body;
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw new Error('获取原版图表数据超时');
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// 原版看板接口返回的 overview / trend。server 模式顶部四个指标要和老版本一致，
-// 不能从客户端本地缓存（每源最多 300 条）重新汇总，所以直接读取老接口的 overview。
-async function requestOriginDashboardChart(sourceId) {
-  const params = new URLSearchParams();
-  if (sourceId) params.set('source', sourceId);
-  params.set('top', '1');
-  return requestLegacyOriginJson(`/api/dashboard?${params.toString()}`);
-}
-
-// ---------------------------------------------------------------------------
-// 服务器模式图表缓存：进服务器模式后把所有来源的轻量趋势系列拉到本地。
-// 注意：不能把所有来源的完整 /api/dashboard 一起预取，老服务器端会同时做全库统计，
-// 请求一多会把整个接口拖到所有页面都读不出数据。完整看板只在真正需要时取 top=1。
-// 之后切换数据源的趋势直接读本地缓存。
-// ---------------------------------------------------------------------------
-const ORIGIN_CHART_CACHE_TTL_MS = 5 * 60 * 1000;
-let originChartCache = null;
-let originChartCacheSaveTimer = null;
-let originChartPrefetchPromise = null;
-let originChartPrefetchAt = 0;
-const originChartInFlight = new Map();
-const originTrendInFlight = new Map();
-
-function originChartCacheKey(sourceId) {
-  return String(sourceId || '');
-}
-
-function readOriginChartCache() {
-  if (originChartCache) return originChartCache;
-  const doc = readJson(filePath('origin-chart-cache.json'), null);
-  originChartCache = {
-    version: 1,
-    savedAt: (doc && doc.savedAt) || '',
-    provider: (doc && doc.provider) || '',
-    dashboards: (doc && doc.dashboards && typeof doc.dashboards === 'object')
-      ? doc.dashboards
-      : {},
-  };
-  const provider = serverRuntime.signature || '';
-  if (originChartCache.provider && provider && originChartCache.provider !== provider) {
-    originChartCache.dashboards = {};
-  }
-  return originChartCache;
-}
-
-function scheduleOriginChartCacheSave() {
-  clearTimeout(originChartCacheSaveTimer);
-  originChartCacheSaveTimer = setTimeout(() => {
-    const cache = readOriginChartCache();
-    cache.version = 1;
-    cache.savedAt = new Date().toISOString();
-    cache.provider = serverRuntime.signature || cache.provider || '';
-    writeJson(filePath('origin-chart-cache.json'), cache);
-    originChartCacheSaveTimer = null;
-  }, 600);
-}
-
-function getOriginChartEntry(sourceId) {
-  const cache = readOriginChartCache();
-  const entry = cache.dashboards[originChartCacheKey(sourceId)];
-  if (!entry || typeof entry !== 'object') return null;
-  return entry;
-}
-
-function putOriginChartEntry(sourceId, data) {
-  const cache = readOriginChartCache();
-  const now = Date.now();
-  const key = originChartCacheKey(sourceId);
-  cache.dashboards[key] = {
-    at: now,
-    overviewAt: now,
-    trendAt: now,
-    overview: (data && data.overview) || null,
-    trend: (data && data.trend) || null,
-  };
-  scheduleOriginChartCacheSave();
-}
-
-function putOriginChartTrend(sourceId, trend) {
-  const cache = readOriginChartCache();
-  const key = originChartCacheKey(sourceId);
-  const prev = cache.dashboards[key] && typeof cache.dashboards[key] === 'object'
-    ? cache.dashboards[key]
-    : {};
-  cache.dashboards[key] = {
-    ...prev,
-    at: Date.now(),
-    trendAt: Date.now(),
-    trend: trend || null,
-  };
-  scheduleOriginChartCacheSave();
-}
-
-async function loadOriginChartData(sourceId, force) {
-  const key = originChartCacheKey(sourceId);
-  const cached = getOriginChartEntry(key);
-  // 顶部四个指标必须来自原版 /api/dashboard 的 overview（含完整库统计）；
-  // 只预取了趋势的缓存没有 overview，不能拿来伪装整张看板。
-  if (!force && cached && cached.overview && cached.overviewAt
-      && Date.now() - cached.overviewAt < ORIGIN_CHART_CACHE_TTL_MS) {
-    return cached;
-  }
-  if (originChartInFlight.has(key)) return originChartInFlight.get(key);
-  const task = (async () => {
-    const remote = await requestOriginDashboardChart(key);
-    if (!remote) return null;
-    const entry = {
-      at: Date.now(),
-      overviewAt: Date.now(),
-      trendAt: Date.now(),
-      overview: remote.overview || null,
-      trend: remote.trend || null,
-    };
-    putOriginChartEntry(key, entry);
-    return entry;
-  })();
-  originChartInFlight.set(key, task);
-  try {
-    return await task;
-  } finally {
-    if (originChartInFlight.get(key) === task) originChartInFlight.delete(key);
-  }
-}
-
-async function loadOriginTrendData(sourceId, force) {
-  const key = originChartCacheKey(sourceId);
-  const cached = getOriginChartEntry(key);
-  if (!force && cached && cached.trend) return cached.trend;
-  if (originTrendInFlight.has(key)) return originTrendInFlight.get(key);
-  const trendPath = '/api/trend?source=' + encodeURIComponent(key);
-  const task = (async () => {
-    const trend = await requestLegacyOriginJson(trendPath);
-    if (!trend) return null;
-    putOriginChartTrend(key, trend);
-    return trend;
-  })();
-  originTrendInFlight.set(key, task);
-  try {
-    return await task;
-  } finally {
-    if (originTrendInFlight.get(key) === task) originTrendInFlight.delete(key);
-  }
-}
-
-async function runOriginPrefetchPool(items, limit, worker) {
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const item = items[cursor++];
-      try { await worker(item); } catch (_err) { /* 单个源失败不影响其它 */ }
-    }
-  });
-  await Promise.all(runners);
-}
-
-function prefetchOriginCharts(force) {
-  if (!legacyOriginHeaders() || !serverRuntime.base) return Promise.resolve(false);
-  if (originChartPrefetchPromise) return originChartPrefetchPromise;
-  if (!force && Date.now() - originChartPrefetchAt < ORIGIN_CHART_CACHE_TTL_MS) {
-    return Promise.resolve(false);
-  }
-  originChartPrefetchAt = Date.now();
-  const ids = [''];
-  const seen = new Set(['']);
-  for (const source of readRemoteSources()) {
-    if (source.enabled === false) continue;
-    const id = String(source.id || '');
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      ids.push(id);
-    }
-  }
-  originChartPrefetchPromise = runOriginPrefetchPool(ids, 2, async (sourceId) => {
-    if (currentDataMode() !== 'server') return;
-    await loadOriginTrendData(sourceId, true);
-  }).finally(() => {
-    originChartPrefetchPromise = null;
-    originChartPrefetchAt = Date.now();
-  });
-  return originChartPrefetchPromise;
-}
-
-async function serveOriginalChartApi(pathname) {
-  let url;
-  try {
-    url = new URL(String(pathname || '/'), 'http://localhost');
-  } catch (_err) {
-    return undefined;
-  }
-  const path = url.pathname.replace(/\/+$/, '') || '/';
-  const allowed = new Set([
-    '/api/trend',
-    '/api/events',
-    '/api/event',
-    '/api/event_by_topic',
-    '/api/similar',
-    '/api/dashboard',
-  ]);
-  if (!allowed.has(path)) return undefined;
-  if (!legacyOriginHeaders()) return undefined;
-  if (path === '/api/dashboard') {
-    const local = compat.handleGet(pathname, currentEngineContext());
-    const sourceId = originSourceCode(url.searchParams.get('source') || '');
-    let original = null;
-    try {
-      original = await loadOriginChartData(sourceId, false);
-    } catch (_err) {
-      // 老看板接口失败时退回原趋势接口，至少保证图表不空。
-    }
-    if (!original) {
-      const trendPath = '/api/trend?source=' + encodeURIComponent(sourceId);
-      try {
-        const trend = await requestLegacyOriginJson(trendPath);
-        if (trend) return { ...local, trend };
-      } catch (_err) { /* 最后退回本地兼容数据 */ }
-      return local;
-    }
-    return {
-      ...local,
-      overview: (original && original.overview) || local.overview,
-      trend: (original && original.trend) || local.trend,
-    };
-  }
-  if (path === '/api/trend') {
-    const sourceId = originSourceCode(url.searchParams.get('source') || '');
-    try {
-      const trend = await loadOriginTrendData(sourceId, false);
-      if (trend) return trend;
-    } catch (_err) {
-      // 缓存不可用时退回原来的 /api/trend。
-    }
-    mapOriginSourceParam(url);
-  } else if (path === '/api/events') {
-    mapOriginSourceParam(url);
-  }
-  if (path === '/api/event_by_topic') mapOriginTopicParam(url);
-  const body = await requestLegacyOriginJson(url.pathname + url.search);
-  return body === null ? undefined : body;
-}
 
 function serverFrpTokenOf(server) {
   return decryptToken({
@@ -934,6 +611,7 @@ function remotePublicSource(source) {
       ? 'crawler'
       : (source.serverType === 'origin' ? 'origin' : 'rss'),
     historyGap: !!source.historyGap,
+    backfillComplete: source.backfillComplete === true,
   };
 }
 
@@ -1024,9 +702,22 @@ function mergeRemoteSources(rawSources) {
       lastSeq = 0;
       dropIds.add(id);
     }
-    let historyGap = !reset && !!old.historyGap;
-    if (!reset && lastSeq > 0 && oldestSeq > 0 && lastSeq + 1 < oldestSeq) {
+    // origin-v1 的 seq 是毫秒时间戳，不能用 +1 判断连续性；旧版本留下的
+    // historyGap 也是误报，这里顺手清掉。整数序号协议仍然保留缺口检测。
+    const timestampSeq = /^origin-v1:/.test(historyId) || latestSeq > 1e12;
+    let historyGap = !reset && !timestampSeq && !!old.historyGap;
+    if (!reset && !timestampSeq && lastSeq > 0 && oldestSeq > 0 && lastSeq + 1 < oldestSeq) {
       historyGap = true;
+    }
+    let backfillComplete = !reset && old.backfillComplete === true;
+    let backfillUntil = reset ? '' : String(old.backfillUntil || '');
+    // 服务端把保留窗口调大后，需要重新补一次更早的历史。
+    if (backfillComplete && Number(old.oldestSeq) > 0 && oldestSeq < Number(old.oldestSeq)) {
+      backfillComplete = false;
+      // 保留已经覆盖到的最早位置，只从该位置继续向更早补，不重新下载已有时段。
+      if (!backfillUntil) {
+        backfillUntil = remoteSourceCoverageStart(id);
+      }
     }
     const base = reset ? {} : old;
     next.push({
@@ -1045,6 +736,8 @@ function mergeRemoteSources(rawSources) {
       latestSeq,
       lastSeq,
       historyGap,
+      backfillComplete,
+      backfillUntil,
       lastFetchAt: reset ? '' : (old.lastFetchAt || ''),
       lastSnapshotAt: reset ? '' : (old.lastSnapshotAt || ''),
       lastStatus: reset ? '' : (old.lastStatus || ''),
@@ -1182,10 +875,14 @@ function mergeRemoteSnapshots(sourceId, snapshotList) {
       count: Number(source.lastCount) || 0,
     };
   }
+  const ageCutoff = Date.now() - REMOTE_ITEM_MAX_AGE_MS;
   const kept = [...mine.values()]
+    .filter((item) => {
+      const observed = Date.parse(item.lastSeenAt || item.fetchedAt || item.publishedAt || '');
+      return !Number.isFinite(observed) || observed >= ageCutoff;
+    })
     .sort((a, b) => String(b.lastSeenAt || b.publishedAt || '')
-      .localeCompare(String(a.lastSeenAt || a.publishedAt || '')))
-    .slice(0, REMOTE_MAX_ITEMS_PER_SOURCE);
+      .localeCompare(String(a.lastSeenAt || a.publishedAt || '')));
   writeRemoteItems([...allItems.filter((item) => item.sourceId !== sourceId), ...kept]);
   source.lastSeq = lastSeq;
   writeRemoteSources(sources);
@@ -1196,6 +893,343 @@ function mergeRemoteSnapshots(sourceId, snapshotList) {
     lastSnapshotAt: source.lastSnapshotAt,
     count: Number(source.lastCount) || 0,
   };
+}
+
+function sourceUsesTimestampSeq(source) {
+  if (!source) return false;
+  return /^origin-v1:/.test(String(source.historyId || '')) || Number(source.latestSeq) > 1e12;
+}
+
+function serverSupportsSnapshotWindow() {
+  const caps = serverRuntime.meta && serverRuntime.meta.capabilities;
+  return Array.isArray(caps) && caps.includes('snapshot-window');
+}
+
+function sourceSupportsProgressiveSync(source) {
+  return serverSupportsSnapshotWindow() || sourceUsesTimestampSeq(source);
+}
+
+function sourceBackfillInitialized(source) {
+  return Number(source && source.lastSeq) > 0
+    && Number.isFinite(Date.parse(String((source && source.backfillUntil) || '')));
+}
+
+function remoteSourceCoverageStart(sourceId) {
+  let earliest = Infinity;
+  for (const item of readRemoteItems()) {
+    if (item.sourceId !== sourceId) continue;
+    for (const list of [item.rankHistory, item.heatHistory]) {
+      for (const entry of Array.isArray(list) ? list : []) {
+        const at = Date.parse(String((entry && entry.at) || ''));
+        if (Number.isFinite(at) && at < earliest) earliest = at;
+      }
+    }
+  }
+  return Number.isFinite(earliest) ? new Date(earliest).toISOString() : '';
+}
+
+function historyEntryTime(entry) {
+  const ms = Date.parse(String((entry && entry.at) || ''));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function mergeHistoryLists(existing, incoming) {
+  const byTime = new Map();
+  for (const list of [existing, incoming]) {
+    for (const entry of Array.isArray(list) ? list : []) {
+      const ms = historyEntryTime(entry);
+      if (ms) byTime.set(ms, entry);
+    }
+  }
+  return [...byTime.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, entry]) => entry);
+}
+
+function mergeTitleHistoryLists(existing, incoming) {
+  const byTime = new Map();
+  for (const list of [existing, incoming]) {
+    for (const entry of Array.isArray(list) ? list : []) {
+      const ms = historyEntryTime(entry);
+      if (ms) byTime.set(ms, entry);
+    }
+  }
+  const collapsed = [];
+  for (const [, entry] of [...byTime.entries()].sort((a, b) => a[0] - b[0])) {
+    const title = String((entry && entry.title) || '');
+    if (!collapsed.length || String(collapsed[collapsed.length - 1].title || '') !== title) {
+      collapsed.push(entry);
+    }
+  }
+  return collapsed;
+}
+
+// 背填写入：只补更早的快照，不覆盖本地已经有的“最新”标题、排名和热度。
+function mergeRemoteHistoricalSnapshots(sourceId, snapshotList) {
+  if (!Array.isArray(snapshotList)) throw new Error('服务器快照历史格式不正确');
+  const sources = readRemoteSources();
+  const source = sources.find((item) => item.id === sourceId);
+  if (!source) throw new Error('服务器来源不存在');
+  if (!source.historyId) throw new Error('服务器来源缺少快照历史标识');
+  const allItems = readRemoteItems();
+  const mine = new Map();
+  for (const item of allItems) {
+    if (item.sourceId === sourceId) mine.set(item.id, item);
+  }
+  const pending = new Map();
+  let lastSeq = Math.max(0, Number(source.lastSeq) || 0);
+  const ordered = snapshotList.slice().sort(
+    (a, b) => Number(b && b.seq) - Number(a && a.seq)
+  );
+  for (const snapshot of ordered) {
+    if (!snapshot || typeof snapshot !== 'object') throw new Error('服务器快照格式不正确');
+    const seq = Number(snapshot.seq);
+    if (!Number.isInteger(seq) || seq <= 0) throw new Error('服务器快照缺少有效的 seq');
+    if (!Array.isArray(snapshot.items)) throw new Error('服务器快照缺少 items');
+    const at = String(snapshot.snapshot_at || '').trim();
+    if (!at || !Number.isFinite(Date.parse(at))) {
+      throw new Error('服务器快照缺少有效的 snapshot_at');
+    }
+    if (lastSeq > 0 && seq >= lastSeq) continue;
+    snapshot.items.forEach((raw, index) => {
+      if (!raw || typeof raw !== 'object') return;
+      const title = String(raw.title || '').trim().slice(0, 500);
+      if (!title) return;
+      const rawId = raw.id !== undefined && raw.id !== null && String(raw.id).trim()
+        ? String(raw.id).trim()
+        : (raw.url ? String(raw.url) : title);
+      const id = crypto.createHash('sha1').update(`${sourceId}|${rawId}`).digest('hex');
+      let link = '';
+      if (raw.url) {
+        try {
+          const parsed = new URL(String(raw.url).trim());
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') link = parsed.toString();
+        } catch (_err) { /* invalid url -> no link */ }
+      }
+      const publishedMs = Date.parse(String(raw.published_at || ''));
+      const publishedAt = Number.isFinite(publishedMs) ? new Date(publishedMs).toISOString() : '';
+      const rank = Number(raw.rank) > 0 ? Number(raw.rank) : index + 1;
+      const heat = usableHeatValue(raw.heat);
+      let item = mine.get(id);
+      if (!item) {
+        item = {
+          id,
+          sourceId,
+          title,
+          link,
+          publishedAt: publishedAt || at,
+          fetchedAt: at,
+          rank,
+          heat,
+          heatHistory: [],
+          summary: String(raw.summary || '').slice(0, 4000),
+          firstSeenAt: at,
+          lastSeenAt: at,
+          rankHistory: [],
+          titleHistory: [],
+        };
+        mine.set(id, item);
+      }
+      let row = pending.get(id);
+      if (!row) {
+        row = { item, ranks: [], heats: [], titles: [], oldestMs: 0, oldestAt: at };
+        pending.set(id, row);
+      }
+      row.ranks.push({ at, rank });
+      if (heat !== null) row.heats.push({ at, heat });
+      row.titles.push({ at, title });
+      const atMs = Date.parse(at);
+      if (!row.oldestMs || atMs < row.oldestMs) {
+        row.oldestMs = atMs;
+        row.oldestAt = at;
+      }
+    });
+  }
+  if (!pending.size) return { changed: false, processed: 0 };
+  for (const row of pending.values()) {
+    const item = row.item;
+    item.rankHistory = mergeHistoryLists(item.rankHistory, row.ranks);
+    item.heatHistory = mergeHistoryLists(item.heatHistory, row.heats);
+    item.titleHistory = mergeTitleHistoryLists(item.titleHistory, row.titles);
+    const currentFirst = Date.parse(String(item.firstSeenAt || ''));
+    if (!Number.isFinite(currentFirst) || row.oldestMs < currentFirst) {
+      item.firstSeenAt = row.oldestAt;
+    }
+    item.rankHistory = trimHistory(item.rankHistory, MAX_HISTORY_AGE_MS, MAX_HISTORY_ENTRIES);
+    item.heatHistory = trimHistory(item.heatHistory, MAX_HISTORY_AGE_MS, MAX_HISTORY_ENTRIES);
+    item.titleHistory = trimHistory(item.titleHistory, MAX_HISTORY_AGE_MS, MAX_HISTORY_ENTRIES);
+  }
+  const ageCutoff = Date.now() - REMOTE_ITEM_MAX_AGE_MS;
+  const kept = [...mine.values()]
+    .filter((item) => {
+      const observed = Date.parse(item.lastSeenAt || item.fetchedAt || item.publishedAt || '');
+      return !Number.isFinite(observed) || observed >= ageCutoff;
+    })
+    .sort((a, b) => String(b.lastSeenAt || b.publishedAt || '')
+      .localeCompare(String(a.lastSeenAt || a.publishedAt || '')));
+  writeRemoteItems([...allItems.filter((item) => item.sourceId !== sourceId), ...kept]);
+  return { changed: true, processed: ordered.length };
+}
+
+function usableHeatValue(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  if (!text || text === '-') return null;
+  return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
+function remoteWindowPageLimit(source, startMs, endMs) {
+  if (serverSupportsSnapshotWindow()) return REMOTE_WINDOW_PAGE_LIMIT;
+  const intervalMs = Math.max(1, Number(source.intervalMinutes) || 30) * 60000;
+  return Math.min(
+    REMOTE_WINDOW_PAGE_LIMIT,
+    Math.max(1, Math.ceil((endMs - startMs) / intervalMs) + 2)
+  );
+}
+
+async function fetchRemoteWindow(source, startMs, endMs) {
+  const settings = readSettings();
+  if (settings.dataMode !== 'server') return null;
+  if (!serverRuntime.base) throw new Error('服务器尚未连接');
+  const token = serverTokenOf(settings.server);
+  const windowMode = serverSupportsSnapshotWindow();
+  const timestampMode = !windowMode && sourceUsesTimestampSeq(source);
+  if (!windowMode && !timestampMode) return null;
+  const limit = remoteWindowPageLimit(source, startMs, endMs);
+  const snapshots = [];
+  let afterSeq = windowMode ? 0 : Math.max(0, Math.floor(startMs) - 1);
+  for (let page = 0; page < 100; page += 1) {
+    const options = {
+      afterSeq,
+      limit,
+      itemLimit: REMOTE_SNAPSHOT_ITEM_LIMIT,
+    };
+    if (windowMode) {
+      options.since = new Date(startMs).toISOString();
+      options.until = new Date(endMs).toISOString();
+    }
+    const body = await remoteApi.fetchSnapshots(
+      serverRuntime.base,
+      token,
+      source.id,
+      options
+    );
+    if (String(body.history_id || '') !== String(source.historyId || '')) {
+      throw new Error('服务器快照历史已重置，请点击「重新连接」');
+    }
+    const list = Array.isArray(body.snapshots) ? body.snapshots : [];
+    for (const snapshot of list) {
+      const at = Date.parse(String((snapshot && snapshot.snapshot_at) || ''));
+      if (!Number.isFinite(at) || at < startMs || at > endMs) continue;
+      snapshots.push(snapshot);
+    }
+    const more = list.length > 0 && body.has_more === true;
+    if (!more) break;
+    const next = Number(body.next_after_seq);
+    if (!Number.isFinite(next) || next <= afterSeq) break;
+    if (timestampMode && list.some((snapshot) => {
+      const at = Date.parse(String((snapshot && snapshot.snapshot_at) || ''));
+      return Number.isFinite(at) && at > endMs;
+    })) break;
+    afterSeq = next;
+  }
+  return snapshots.sort((a, b) => Number(a.seq) - Number(b.seq));
+}
+
+async function syncLatestRemoteWindow(source) {
+  const nowMs = Date.now();
+  const startMs = nowMs - REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+  const snapshots = await fetchRemoteWindow(source, startMs, nowMs);
+  if (snapshots === null) return { supported: false, changed: false };
+  const result = mergeRemoteSnapshots(source.id, snapshots);
+  const current = readRemoteSources().find((item) => item.id === source.id);
+  if (current && !current.backfillComplete) {
+    let until = String(current.backfillUntil || '');
+    if (!until || !Number.isFinite(Date.parse(until))) {
+      until = new Date(startMs).toISOString();
+    }
+    updateRemoteSourceStatus(source.id, {
+      backfillUntil: until,
+      lastFetchAt: new Date(nowMs).toISOString(),
+      lastStatus: 'ok',
+      lastError: '',
+    });
+  }
+  return { supported: true, changed: !!result.changed };
+}
+
+async function backfillRemoteSource(sourceId, control) {
+  for (let chunk = 0; chunk < 1000; chunk += 1) {
+    if (control && control.canceled) return false;
+    if (backgroundSyncShouldYield(control)) return false;
+    const source = readRemoteSources().find((item) => item.id === sourceId);
+    if (!source) return false;
+    if (source.backfillComplete) return true;
+    if (!sourceSupportsProgressiveSync(source)) return false;
+    let untilMs = Date.parse(String(source.backfillUntil || ''));
+    if (!Number.isFinite(untilMs)) {
+      untilMs = Date.now() - REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+    }
+    const startMs = untilMs - REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+    let snapshots;
+    try {
+      snapshots = await fetchRemoteWindow(source, startMs, untilMs);
+      if (snapshots === null) return false;
+      mergeRemoteHistoricalSnapshots(sourceId, snapshots);
+    } catch (err) {
+      updateRemoteSourceStatus(sourceId, {
+        lastStatus: 'error',
+        lastError: String((err && err.message) || err).slice(0, 400),
+      });
+      return false;
+    }
+    const oldestSeq = Number(source.oldestSeq) || 0;
+    const minSeq = snapshots.reduce((min, snapshot) => Math.min(min, Number(snapshot.seq) || min), Infinity);
+    const retentionHours = Number(serverRuntime.meta && serverRuntime.meta.retention_hours) || 24;
+    const retentionFloor = Date.now() - Math.min(31 * 24, Math.max(1, retentionHours)) * HOUR;
+    const localMonthFloor = Date.now() - 31 * 24 * HOUR;
+    let done = false;
+    let reachedServerOldest = false;
+    if (sourceUsesTimestampSeq(source)) {
+      if (oldestSeq > 0 && (minSeq <= oldestSeq || startMs <= oldestSeq)) {
+        done = true;
+        reachedServerOldest = true;
+      }
+      if (startMs <= localMonthFloor) done = true;
+    } else {
+      if (oldestSeq > 0 && Number.isFinite(minSeq) && minSeq <= oldestSeq) {
+        done = true;
+        reachedServerOldest = true;
+      }
+      if (startMs <= retentionFloor) done = true;
+    }
+    const nextUntil = new Date(startMs).toISOString();
+    let coverageBoundary = nextUntil;
+    if (done) {
+      if (reachedServerOldest && sourceUsesTimestampSeq(source) && oldestSeq > 0) {
+        coverageBoundary = new Date(oldestSeq).toISOString();
+      } else if (snapshots.length) {
+        const earliest = snapshots.reduce((min, snapshot) => {
+          const at = Date.parse(String((snapshot && snapshot.snapshot_at) || ''));
+          return Number.isFinite(at) ? Math.min(min, at) : min;
+        }, Infinity);
+        if (Number.isFinite(earliest)) coverageBoundary = new Date(earliest).toISOString();
+      }
+    }
+    updateRemoteSourceStatus(sourceId, {
+      backfillComplete: done,
+      // 即使已经完整也保留覆盖边界；将来服务端把保留窗口调大时从这里继续。
+      backfillUntil: coverageBoundary,
+      lastFetchAt: new Date().toISOString(),
+      lastStatus: 'ok',
+      lastError: '',
+    });
+    serverRuntime.lastSyncAt = new Date().toISOString();
+    notifyUpdated();
+    completeServerSyncUnit(control);
+    if (done) return true;
+  }
+  return false;
 }
 
 function updateRemoteSourceStatus(sourceId, patch) {
@@ -1213,6 +1247,27 @@ function remoteSourceDue(source, force) {
     if (last && Date.now() - last < interval) return false;
   }
   return true;
+}
+
+function snapshotPageHasGap(body, cursor) {
+  const snapshots = Array.isArray(body && body.snapshots) ? body.snapshots : [];
+  if (!snapshots.length) return false;
+  const seqs = [...new Set(snapshots
+    .map((snapshot) => Number(snapshot && snapshot.seq))
+    .filter((seq) => Number.isInteger(seq) && seq > 0))]
+    .sort((a, b) => a - b);
+  if (!seqs.length) return false;
+  // origin-v1 的 seq 是毫秒时间戳，批次之间本来就不是 +1；
+  // 只有整数序号协议的服务器才能用相邻 seq 判断缺批。
+  const timestampSeq = seqs[0] > 1e12 || Number(body.oldest_seq) > 1e12;
+  if (timestampSeq) return false;
+  const oldestSeq = Number(body.oldest_seq) || 0;
+  const expectedFirst = cursor > 0 ? cursor + 1 : Math.max(1, oldestSeq);
+  if (seqs[0] > expectedFirst) return true;
+  for (let i = 1; i < seqs.length; i += 1) {
+    if (seqs[i] !== seqs[i - 1] + 1) return true;
+  }
+  return false;
 }
 
 async function fetchOneRemoteSource(server, base, source) {
@@ -1236,7 +1291,7 @@ async function fetchOneRemoteSource(server, base, source) {
         {
           afterSeq: cursor,
           limit: REMOTE_HISTORY_PAGE_SIZE,
-          itemLimit: REMOTE_MAX_ITEMS_PER_SOURCE,
+          itemLimit: REMOTE_SNAPSHOT_ITEM_LIMIT,
         }
       );
       if (String(body.history_id || '') !== String(source.historyId || '')) {
@@ -1262,6 +1317,7 @@ async function fetchOneRemoteSource(server, base, source) {
       }
       latestSeq = Math.max(latestSeq, Number(body.latest_seq));
       oldestSeq = Number(body.oldest_seq);
+      if (snapshotPageHasGap(body, pageStart)) gap = true;
       if (body.gap === true) gap = true;
       const next = Number(body.next_after_seq);
       if (Number.isFinite(next) && next > cursor) cursor = next;
@@ -1270,6 +1326,7 @@ async function fetchOneRemoteSource(server, base, source) {
         throw new Error('服务器快照历史分页游标没有前进');
       }
     }
+    if (latestSeq > 0 && cursor < latestSeq) gap = true;
     updateRemoteSourceStatus(source.id, {
       lastFetchAt: attemptedAt,
       lastStatus: 'ok',
@@ -1305,24 +1362,204 @@ async function refreshRemoteSourceList(force) {
   return true;
 }
 
-async function refreshRemoteSnapshots(force) {
+function syncSourceTargetStartMs(source, nowMs) {
+  const localMonthFloor = nowMs - 31 * 24 * HOUR;
+  if (sourceUsesTimestampSeq(source) && Number(source.oldestSeq) > 1e12) {
+    return Math.max(localMonthFloor, Math.min(nowMs, Number(source.oldestSeq)));
+  }
+  const retentionHours = Number(serverRuntime.meta && serverRuntime.meta.retention_hours) || 24;
+  return nowMs - Math.min(31 * 24, Math.max(24, retentionHours)) * HOUR;
+}
+
+function readServerSyncProgress(sources) {
+  const nowMs = Date.now();
+  const windowMs = REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+  let totalMs = 0;
+  let coveredMs = 0;
+  let totalChunks = 0;
+  let coveredChunks = 0;
+  let sourceCount = 0;
+  let allComplete = true;
+  for (const source of sources || []) {
+    if (source.enabled === false) continue;
+    sourceCount += 1;
+    const targetStart = syncSourceTargetStartMs(source, nowMs);
+    const total = Math.max(0, nowMs - targetStart);
+    let coveredStart = nowMs;
+    if (source.backfillComplete) {
+      coveredStart = targetStart;
+    } else {
+      const untilMs = Date.parse(String(source.backfillUntil || ''));
+      if (Number.isFinite(untilMs)) coveredStart = Math.max(targetStart, Math.min(nowMs, untilMs));
+    }
+    const covered = Math.max(0, nowMs - coveredStart);
+    const chunks = total > 0 ? Math.max(1, Math.ceil(total / windowMs)) : 0;
+    const doneChunks = source.backfillComplete
+      ? chunks
+      : Math.min(chunks, Math.max(0, Math.floor(covered / windowMs)));
+    totalMs += total;
+    coveredMs += Math.min(total, covered);
+    totalChunks += chunks;
+    coveredChunks += doneChunks;
+    if (!source.backfillComplete) allComplete = false;
+  }
+  const percent = totalMs > 0
+    ? Math.max(0, Math.min(100, Math.round((coveredMs / totalMs) * 100)))
+    : 100;
+  let label;
+  if (!sourceCount) label = '没有启用的数据源';
+  else if (allComplete) label = '历史已完整，正在检查最新快照';
+  else label = `正在拉取历史 · 已拉取 ${coveredChunks}/${totalChunks} 个 12 小时分段`;
+  return { percent, label, coveredChunks, totalChunks, allComplete };
+}
+
+function buildServerSyncPlan(sources) {
+  const nowMs = Date.now();
+  const windowMs = REMOTE_BACKFILL_WINDOW_HOURS * HOUR;
+  let totalUnits = 0;
+  let enabledCount = 0;
+  let allComplete = true;
+  for (const source of sources || []) {
+    if (source.enabled === false) continue;
+    enabledCount += 1;
+    if (!source.backfillComplete) allComplete = false;
+    if (source.backfillComplete) {
+      totalUnits += 1;
+      continue;
+    }
+    if (!sourceSupportsProgressiveSync(source)) {
+      totalUnits += 1;
+      continue;
+    }
+    const targetStart = syncSourceTargetStartMs(source, nowMs);
+    let untilMs = Date.parse(String(source.backfillUntil || ''));
+    if (!Number.isFinite(untilMs)) untilMs = nowMs - windowMs;
+    untilMs = Math.max(targetStart, Math.min(nowMs, untilMs));
+    const olderChunks = Math.ceil(Math.max(0, untilMs - targetStart) / windowMs);
+    totalUnits += 1 + olderChunks;
+  }
+  return { totalUnits, enabledCount, allComplete };
+}
+
+function reportServerSyncWork(control) {
+  if (!control || !control.plan || typeof control.onProgress !== 'function') return;
+  const plan = control.plan;
+  const total = Math.max(0, plan.totalUnits);
+  const done = Math.max(0, Math.min(total, control.completedUnits || 0));
+  const percent = total > 0 ? Math.round((done / total) * 100) : 100;
+  let label;
+  if (!plan.enabledCount) label = '没有启用的数据源';
+  else if (plan.allComplete) label = `正在检查最新快照 · 已完成 ${done}/${total}`;
+  else label = `正在拉取历史 · 已拉取 ${done}/${total} 个 12 小时分段`;
+  control.lastPercent = percent;
+  control.onProgress({
+    percent,
+    label,
+    coveredChunks: done,
+    totalChunks: total,
+    canceled: !!control.canceled,
+  });
+}
+
+function completeServerSyncUnit(control) {
+  if (!control) return;
+  control.completedUnits = (control.completedUnits || 0) + 1;
+  reportServerSyncWork(control);
+}
+
+async function refreshRemoteSnapshots(force, control) {
   if (serverRuntime.phase !== 'ready' || !serverRuntime.base) return false;
   const settings = readSettings();
   if (settings.dataMode !== 'server') return false;
+  if (control && control.canceled) return false;
+  if (backgroundSyncShouldYield(control)) return false;
   const sources = readRemoteSources();
+  if (control) {
+    control.plan = buildServerSyncPlan(sources);
+    control.completedUnits = 0;
+    reportServerSyncWork(control);
+  }
   let changed = false;
+  const backfillIds = [];
   for (const source of sources) {
     if (source.enabled === false) continue;
-    if (!remoteSourceDue(source, force)) continue;
+    if (control && control.canceled) break;
+    if (backgroundSyncShouldYield(control)) break;
+    const progressive = !source.backfillComplete && sourceSupportsProgressiveSync(source);
+    if (control && source.backfillComplete) {
+      // 已完整时只拉 afterSeq 之后的新数据，不重复下载最近 12 小时。
+      const result = await fetchOneRemoteSource(settings.server, serverRuntime.base, source);
+      if (result.ok) changed = true;
+      if (readSettings().dataMode !== 'server') return changed;
+      completeServerSyncUnit(control);
+      continue;
+    }
+    if (progressive) {
+      try {
+        if (sourceBackfillInitialized(source)) {
+          // 已有本地游标：只补新快照，再继续从 backfillUntil 向更早补，
+          // 已经拉取过的 12 小时区间不会重新下载。
+          const incremental = await fetchOneRemoteSource(settings.server, serverRuntime.base, source);
+          if (incremental.ok && incremental.changed) changed = true;
+          backfillIds.push(source.id);
+        } else {
+          // 首次或历史已重置：只拉最新 12 小时，写入后立刻通知界面显示。
+          const result = await syncLatestRemoteWindow(source);
+          if (result.supported === false) {
+            // 该服务器不支持时间窗口；退回旧的完整拉取。
+            const full = await fetchOneRemoteSource(settings.server, serverRuntime.base, source);
+            if (full.ok) {
+              changed = true;
+              updateRemoteSourceStatus(source.id, { backfillComplete: true, backfillUntil: '' });
+            }
+          } else {
+            if (result.changed) changed = true;
+            backfillIds.push(source.id);
+          }
+        }
+      } catch (err) {
+        updateRemoteSourceStatus(source.id, {
+          lastFetchAt: new Date().toISOString(),
+          lastStatus: 'error',
+          lastError: String((err && err.message) || err).slice(0, 400),
+        });
+      }
+      if (readSettings().dataMode !== 'server') return changed;
+      completeServerSyncUnit(control);
+      continue;
+    }
+    if (!force && !remoteSourceDue(source, force)) continue;
     const result = await fetchOneRemoteSource(settings.server, serverRuntime.base, source);
-    if (result.ok) changed = true;
+    if (result.ok) {
+      changed = true;
+      if (!source.backfillComplete) {
+        updateRemoteSourceStatus(source.id, { backfillComplete: true, backfillUntil: '' });
+      }
+    }
     if (readSettings().dataMode !== 'server') return changed;
+    completeServerSyncUnit(control);
   }
+
   if (changed) {
     serverRuntime.lastSyncAt = new Date().toISOString();
     notifyUpdated();
   }
-  return changed;
+
+  // 每拉完一段 12 小时就写入并刷新界面；能拉多少就显示多少。
+  let backfillCompleted = false;
+  for (const sourceId of backfillIds) {
+    if (readSettings().dataMode !== 'server') return changed || backfillCompleted;
+    if (control && control.canceled) break;
+    if (backgroundSyncShouldYield(control)) break;
+    const ok = await backfillRemoteSource(sourceId, control);
+    if (ok) backfillCompleted = true;
+  }
+  if (backfillCompleted) {
+    serverRuntime.lastSyncAt = new Date().toISOString();
+    notifyUpdated();
+  }
+  if (control) reportServerSyncWork(control);
+  return changed || backfillCompleted;
 }
 
 function resolveFrpCaFile(server) {
@@ -1476,6 +1713,7 @@ async function startServerSession() {
     return;
   }
   const generation = ++serverRuntime.generation;
+  clearServerReconnectTimer();
   stopActiveFrpc();
   serverRuntime.phase = 'connecting';
   serverRuntime.error = '';
@@ -1502,6 +1740,7 @@ async function startServerSession() {
         if (serverRuntime.frpcProc !== proc) return;
         serverRuntime.phase = 'error';
         serverRuntime.error = `frpc 启动失败：${String((err && err.message) || err)}`;
+        scheduleServerReconnect();
         notifyUpdated();
       });
       proc.once('exit', (code, signal) => {
@@ -1514,6 +1753,7 @@ async function startServerSession() {
         serverRuntime.error = `frpc 已退出（code=${code}${signal ? `, signal=${signal}` : ''}）${detail ? `：${detail.slice(0, 300)}` : ''}`;
         removeFileQuietly(serverRuntime.frpcConfigPath);
         serverRuntime.frpcConfigPath = '';
+        scheduleServerReconnect();
         notifyUpdated();
       });
       serverRuntime.frpcProc = proc;
@@ -1543,9 +1783,8 @@ async function startServerSession() {
     serverRuntime.lastSyncAt = new Date().toISOString();
     serverRuntime.phase = 'ready';
     serverRuntime.error = '';
+    resetServerReconnect();
     notifyUpdated();
-    // 连接就绪后一次性预热所有来源的轻量趋势，后续切换数据源直接读本地缓存。
-    prefetchOriginCharts(true).catch(() => {});
   } catch (err) {
     if (generation !== serverRuntime.generation) return;
     stopActiveFrpc();
@@ -1553,11 +1792,13 @@ async function startServerSession() {
     serverRuntime.error = String((err && err.message) || err);
     serverRuntime.meta = null;
     serverRuntime.base = '';
+    scheduleServerReconnect();
     notifyUpdated();
   }
 }
 
 function stopServerSession() {
+  resetServerReconnect();
   serverRuntime.generation += 1;
   stopActiveFrpc();
   serverRuntime.phase = 'idle';
@@ -1570,37 +1811,63 @@ function stopServerSession() {
   notifyUpdated();
 }
 
-async function ensureServerMode(force) {
-  const run = async () => {
-    const settings = readSettings();
-    if (settings.dataMode !== 'server') return;
-    const server = settings.server;
-    if (!serverConfigComplete(server)) {
-      serverRuntime.phase = 'error';
-      serverRuntime.error = '请先填写自建服务器连接配置';
-      notifyUpdated();
-      return;
-    }
-    if (serverRuntime.phase !== 'ready') {
-      await startServerSession();
-      if (serverRuntime.phase !== 'ready') return;
-      // 每次新会话先强制补齐一次历史：应用关闭期间或本地模式期间的服务器快照
-      // 不能在启动/切回服务器模式后等一个 interval 才开始同步。
-      await refreshRemoteSnapshots(true);
-      return;
-    }
-    await refreshRemoteSourceList(!!force || Date.now() - serverRuntime.sourcesRefreshedAt >= REMOTE_SOURCES_REFRESH_MS);
-    await refreshRemoteSnapshots(!!force);
-  };
+async function runServerMode(force, control) {
+  if (control && control.canceled) return;
+  const settings = readSettings();
+  if (settings.dataMode !== 'server') return;
+  const server = settings.server;
+  if (!serverConfigComplete(server)) {
+    serverRuntime.phase = 'error';
+    serverRuntime.error = '请先填写自建服务器连接配置';
+    notifyUpdated();
+    return;
+  }
+  if (serverRuntime.phase !== 'ready') {
+    await startServerSession();
+    if (serverRuntime.phase !== 'ready') return;
+    // 每次新会话先强制补齐一次历史：应用关闭期间或本地模式期间的服务器快照
+    // 不能在启动/切回服务器模式后等一个 interval 才开始同步。
+    await refreshRemoteSnapshots(true, control);
+    return;
+  }
+  await refreshRemoteSourceList(!!force || Date.now() - serverRuntime.sourcesRefreshedAt >= REMOTE_SOURCES_REFRESH_MS);
+  await refreshRemoteSnapshots(!!force, control);
+}
+
+function queueRemoteOperation(run) {
   const next = remoteOperationPromise.then(run, run);
   remoteOperationPromise = next.catch(() => {});
-  return next.catch((err) => {
+  return next;
+}
+
+async function ensureServerMode(force) {
+  return queueRemoteOperation(() => runServerMode(force, null)).catch((err) => {
     if (currentDataMode() === 'server') {
       serverRuntime.phase = 'error';
       serverRuntime.error = String((err && err.message) || err);
+      scheduleServerReconnect();
       notifyUpdated();
     }
   });
+}
+
+async function manualServerSync(control) {
+  return queueRemoteOperation(async () => {
+    if (queuedManualSyncControl === control) queuedManualSyncControl = null;
+    return runServerMode(true, control);
+  }).catch((err) => {
+    if (currentDataMode() === 'server') {
+      serverRuntime.phase = 'error';
+      serverRuntime.error = String((err && err.message) || err);
+      scheduleServerReconnect();
+      notifyUpdated();
+    }
+    throw err;
+  });
+}
+
+function backgroundSyncShouldYield(control) {
+  return !control && !!queuedManualSyncControl;
 }
 
 function cleanupStaleFrpConfig() {
@@ -1622,6 +1889,7 @@ function serverStatusSnapshot() {
     serverName: (serverRuntime.meta && serverRuntime.meta.server && serverRuntime.meta.server.name) || '',
     serverVersion: (serverRuntime.meta && serverRuntime.meta.server && serverRuntime.meta.server.version) || '',
     protocol: Number((serverRuntime.meta && serverRuntime.meta.protocol) || 0),
+    retentionHours: Number((serverRuntime.meta && serverRuntime.meta.retention_hours) || 0),
     lastSyncAt: serverRuntime.lastSyncAt || '',
     tunnelPort: Number(serverRuntime.tunnelPort) || 0,
     frpRunning: !!serverRuntime.frpcProc,
@@ -1724,13 +1992,7 @@ async function pushDashboard() {
   if (!mainWindow || mainWindow.isDestroyed() || !rendererReady) return;
   try {
     const pathname = '/api/dashboard?top=50&scope=' + encodeURIComponent('最近 24 小时');
-    let dashboard;
-    if (currentDataMode() === 'server') {
-      dashboard = await serveOriginalChartApi(pathname);
-    }
-    if (!dashboard) {
-      dashboard = compat.handleGet(pathname, currentEngineContext());
-    }
+    const dashboard = compat.handleGet(pathname, currentEngineContext());
     if (!mainWindow || mainWindow.isDestroyed() || !rendererReady) return;
     mainWindow.webContents.send('dashboard:data', {
       dashboard,
@@ -1787,19 +2049,6 @@ function decryptLlmApiKey(llmSettings) {
 }
 
 async function findEventForAnalysis(key) {
-  if (currentDataMode() === 'server' && legacyOriginHeaders()) {
-    for (const hours of [24, 72, 168, 720]) {
-      try {
-        const event = await requestLegacyOriginJson(
-          `/api/event?key=${encodeURIComponent(key)}&hours=${hours}`
-        );
-        if (event && event.title) return event;
-      } catch (_err) {
-        // 换一个时间窗继续找
-      }
-    }
-    return null;
-  }
   const ctx = currentEngineContext();
   for (const hours of [24, 72, 168, 720]) {
     try {
@@ -1959,7 +2208,6 @@ async function doTick(force) {
   }
   if (settings.dataMode === 'server') {
     await ensureServerMode(!!force);
-    prefetchOriginCharts(false).catch(() => {});
   }
 }
 
@@ -2203,6 +2451,68 @@ function registerIpc() {
     return serverPayload();
   });
 
+  ipcMain.handle('server:sync', async () => {
+    if (currentDataMode() !== 'server') throw new Error('当前不是服务器模式');
+    if (activeServerSyncControl) throw new Error('正在刷新服务器数据，请稍候');
+    const sendProgress = (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('server:sync-progress', payload);
+      }
+    };
+    const control = {
+      canceled: false,
+      lastPercent: 0,
+      onProgress: sendProgress,
+    };
+    activeServerSyncControl = control;
+    queuedManualSyncControl = control;
+    sendProgress({ percent: 0, label: '正在准备拉取…', canceled: false });
+    try {
+      await manualServerSync(control);
+      if (serverRuntime.phase !== 'ready') {
+        throw new Error(serverRuntime.error || '服务器数据刷新失败');
+      }
+      serverRuntime.lastSyncAt = new Date().toISOString();
+      notifyUpdated();
+      if (control.canceled) {
+        sendProgress({
+          percent: control.lastPercent || 0,
+          label: '已取消，已拉取的数据已保留',
+          canceled: true,
+        });
+      } else {
+        const finalProgress = readServerSyncProgress(readRemoteSources());
+        if (finalProgress.allComplete) {
+          sendProgress({ percent: 100, label: '同步完成', canceled: false });
+        } else {
+          sendProgress({
+            percent: finalProgress.percent,
+            label: `部分历史仍未拉取：${finalProgress.label}`,
+            canceled: false,
+          });
+        }
+      }
+      return { ...serverPayload(), syncCanceled: control.canceled };
+    } finally {
+      activeServerSyncControl = null;
+      if (queuedManualSyncControl === control) queuedManualSyncControl = null;
+    }
+  });
+
+  ipcMain.handle('server:cancel-sync', async () => {
+    if (!activeServerSyncControl || activeServerSyncControl.canceled) return { ok: false };
+    activeServerSyncControl.canceled = true;
+    if (typeof activeServerSyncControl.onProgress === 'function') {
+      activeServerSyncControl.onProgress({
+        percent: activeServerSyncControl.lastPercent || 0,
+        label: '正在取消…',
+        canceling: true,
+        canceled: false,
+      });
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle('server:set', async (_event, input) => {
     const payload = input || {};
     const settings = readSettings();
@@ -2291,13 +2601,8 @@ function registerIpc() {
 // 原版界面（network-ana-desktop 的 renderer）用到的 IPC 兼容层
 // ---------------------------------------------------------------------------
 function registerCompatIpc() {
-  ipcMain.handle('api:get', async (_event, pathname) => {
-    const path = String(pathname || '/');
-    if (currentDataMode() === 'server') {
-      const original = await serveOriginalChartApi(path);
-      if (original !== undefined) return original;
-    }
-    return compat.handleGet(path, currentEngineContext());
+  ipcMain.handle('api:get', (_event, pathname) => {
+    return compat.handleGet(String(pathname || '/'), currentEngineContext());
   });
 
   ipcMain.handle('api:post', (_event, pathname, body) => {
@@ -2678,6 +2983,7 @@ function onReady() {
     ? path.resolve(process.env.NETANA_DATA_DIR)
     : path.join(app.getPath('userData'), 'data');
   ensureDir(dataDir);
+  migrateRemoteSyncCoverage();
   ensureDefaultSources();
   migrateLegacySummaries();
   migrateRemoteHeatHistory();

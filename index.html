@@ -593,6 +593,86 @@
       background: var(--link); box-shadow: 0 0 0 3px rgba(103, 232, 249, 0.14);
     }
     .active-slot-list.heat .active-slot-count { color: var(--link); }
+    /* 本地模式：近 7 天环形周视图 */
+    .ring-wrap {
+      height: 100%; min-height: 0; display: flex; flex-direction: column;
+      position: relative; padding: 0 2px 2px;
+    }
+    .ring-svg {
+      flex: 1; min-height: 0; width: 100%; height: 100%; display: block;
+    }
+    .ring-day-label {
+      fill: #8a8a90; font-size: 10px; text-anchor: middle;
+      dominant-baseline: middle; pointer-events: none;
+    }
+    .ring-day-label.is-today { fill: #f0f0f4; font-weight: 700; }
+    .ring-center-label {
+      fill: #b4b4bd; font-size: 12px; font-weight: 600;
+      text-anchor: middle; pointer-events: none;
+    }
+    .ring-center-range {
+      fill: #707079; font-size: 9px; text-anchor: middle; pointer-events: none;
+    }
+    .ring-legend {
+      flex: 0 0 auto; padding: 0 4px 2px; text-align: center;
+      color: #7f7f88; font-size: 10px; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .ring-cell {
+      stroke: rgba(10, 10, 11, 0.85); stroke-width: 1;
+      transition: stroke 0.12s ease;
+    }
+    .ring-cell:hover { stroke: rgba(255, 255, 255, 0.5); }
+    .ring-tip {
+      position: absolute; display: none; pointer-events: none; z-index: 20;
+      max-width: 280px; padding: 7px 9px; border: 1px solid #333338;
+      border-radius: 6px; background: #1a1a1d; color: #e8e8ec;
+      font-size: 12px; line-height: 1.55; white-space: pre-line;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    }
+    .ring-tip.show { display: block; }
+    /* 本地模式：近 7 天活跃时间轴条带 */
+    .strip-wrap {
+      height: 100%; min-height: 0; display: flex; flex-direction: column;
+      position: relative; padding: 2px 2px 0;
+    }
+    .strip-grid {
+      flex: 1; min-height: 0; display: grid; gap: 6px;
+    }
+    .strip-day {
+      display: flex; flex-direction: column; align-items: center;
+      justify-content: center; min-width: 0; line-height: 1.25;
+      padding-bottom: 2px;
+    }
+    .strip-day-name { color: #8a8a90; font-size: 11px; font-weight: 600; }
+    .strip-day-date { color: #6e6e77; font-size: 9px; }
+    .strip-day.is-today .strip-day-name { color: #f0f0f4; }
+    .strip-day.is-today .strip-day-date { color: #a1a1aa; }
+    .strip-time {
+      display: flex; align-items: center; justify-content: flex-end;
+      padding-right: 4px; color: #7f7f88; font-size: 10px;
+      white-space: nowrap;
+    }
+    .strip-cell {
+      display: flex; align-items: center; justify-content: center;
+      min-width: 0; border: 1px solid rgba(255, 255, 255, 0.035);
+      border-radius: 6px; font-size: 12px; font-weight: 600;
+      cursor: default; transition: border-color 0.12s ease;
+    }
+    .strip-cell.is-empty { background: #18181c; color: transparent; }
+    .strip-cell:hover { border-color: rgba(255, 255, 255, 0.35); }
+    .strip-legend {
+      flex: 0 0 auto; padding: 4px 0 2px; text-align: center;
+      color: #707079; font-size: 10px;
+    }
+    .strip-tip {
+      position: absolute; display: none; pointer-events: none; z-index: 20;
+      max-width: 280px; padding: 7px 9px; border: 1px solid #333338;
+      border-radius: 6px; background: #1a1a1d; color: #e8e8ec;
+      font-size: 12px; line-height: 1.55; white-space: pre-line;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    }
+    .strip-tip.show { display: block; }
     /* ECharts 的 canvas 是显式像素尺寸：容器变宽的那一帧它比容器窄，右边会露出卡片底色，
        看着就是“图表边缘在抖”。拖动窗口期间（body.resizing）让它始终铺满容器，
        松手后撤掉这条规则，canvas 回到 ECharts 自己的精确尺寸（不会有拉伸模糊） */
@@ -1025,9 +1105,23 @@
     /* 更新完成弹窗 */
     .update-mask { z-index: 520; }
     .update-modal { z-index: 521; }
+    .sync-mask { z-index: 530; }
+    .sync-modal { z-index: 531; width: min(460px, 92vw); }
     .update-version { font-size: 12px; color: var(--num-dim); margin-bottom: 8px; }
 
     .update-notes { white-space: pre-wrap; font-size: 13px; line-height: 1.7; color: #cfcfd6; }
+    .sync-progress-label { margin-bottom: 14px; color: #cfcfd6; font-size: 13px; line-height: 1.6; }
+    .sync-progress-track {
+      height: 8px; overflow: hidden; border-radius: 999px; background: #28282c;
+    }
+    .sync-progress-fill {
+      width: 0; height: 100%; border-radius: inherit; background: var(--accent);
+      transition: width 0.15s ease;
+    }
+    .sync-progress-percent {
+      margin-top: 10px; text-align: right; color: #8a8a90; font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
     .outdated-modal .notice-body p:last-child { margin-bottom: 0; }
     .notice-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
     .notice-body {
@@ -2515,6 +2609,7 @@
             <div class="src-list-head">
               <span class="muted" id="src-server-status"></span>
               <button id="src-server-refresh" class="btn" type="button">重新连接</button>
+              <button id="src-server-sync" class="btn" type="button">立即刷新</button>
             </div>
           </div>
           <div class="card-body src-list" id="src-server-list"><div class="empty">加载中…</div></div>
@@ -3175,6 +3270,19 @@
     </div>
     <div class="notice-foot">
       <button class="btn notice-ok" id="update-close" type="button">知道了</button>
+    </div>
+  </div>
+  <!-- 服务器模式：立即刷新进度 -->
+  <div class="notice-mask sync-mask" id="server-sync-mask" hidden></div>
+  <div class="notice-modal sync-modal" id="server-sync-modal" role="dialog" aria-modal="true" aria-labelledby="server-sync-title" hidden>
+    <div class="notice-head"><h3 id="server-sync-title">刷新服务器数据</h3></div>
+    <div class="notice-body">
+      <div class="sync-progress-label" id="server-sync-label">正在准备拉取…</div>
+      <div class="sync-progress-track"><div class="sync-progress-fill" id="server-sync-fill"></div></div>
+      <div class="sync-progress-percent" id="server-sync-percent">0%</div>
+    </div>
+    <div class="notice-foot">
+      <button class="btn" id="server-sync-cancel" type="button">取消</button>
     </div>
   </div>
   <!-- 免责声明：内容来自 notice.txt，首次启动确认一次，设置页底部也可随时打开 -->

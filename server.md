@@ -6,7 +6,7 @@
 
 - 服务器独立于客户端运行，按来源周期持续采集 RSS / Atom 来源；
 - 每次成功拉取生成一个不可变快照，按来源维护 `seq` 和 `history_id`；
-- 服务器持久化快照历史，默认至少保留 24 小时；
+- 服务器持久化快照历史，参考服务器默认保留 720 小时（一个月）；
 - 客户端按 `seq` 游标分页补齐历史，而不是只取最新一批；
 - 看板、趋势、事件聚簇和大模型分析仍由客户端本地计算，服务器只提供来源和原始快照。
 
@@ -14,7 +14,11 @@
 >
 > 当前 v1 快照协议就是客户端支持的唯一快照同步协议。客户端进入服务器模式时会检查 `meta.capabilities` 中的 `snapshot-history`，并要求来源列表包含 `history_id`、`oldest_seq`、`latest_seq`。缺少这些字段的服务端会被直接判为不匹配，客户端不会降级成“只取最新快照”。客户端和服务器需要同步更新。
 >
-> 客户端代码中另有一条用于迁移旧部署的**只读旧接口适配**（旧版图表接口）。它不是本文件定义的 `/api/v1` 协议的一部分，参考服务器不实现，也不建议新部署启用；没有该适配时，客户端使用 v1 快照在本地计算看板、趋势、事件和词频。
+> **服务器不提供图表或分析接口**
+>
+> `/api/v1` 只提供来源和快照历史。客户端不会请求 `/api/trend`、`/api/events`、`/api/event` 等旧版分析接口，看板、趋势、事件聚簇、词频和词云全部在客户端用快照数据本地计算。
+
+客户端会先拉取最新 12 小时的快照并立即显示，然后从新到旧按 12 小时分段补齐剩余历史；每拉取一段就写入并刷新界面。整数序号协议的服务器会校验 `seq` 连续递增；发现序号缺口时会把 `historyGap` 标为 `true`，来源列表会提示“快照历史不完整”。服务器应持续运行，`RETENTION_HOURS` 需要覆盖客户端要展示的时间区间。
 
 ## 1. 运行要求
 
@@ -24,14 +28,15 @@
 - 支持 TOML 配置的当前版本 `frps` / `frpc`（如果使用 frp 连接方式）。应用不内置 frpc。
 - 操作系统不限；Linux、macOS、Windows 均可运行参考服务器。
 
-### 1.2 24 小时连续运行要求
+### 1.2 一个月连续运行要求
 
 - 服务器进程必须 **7×24 常驻**，且不受客户端是否打开、是否切到本地模式影响。
 - 每次成功采集产生一个快照；采集失败不产生快照，也不占用 `seq`。
-- 保留窗口默认至少 24 小时；对应环境变量为 `RETENTION_HOURS`，最小值为 24。
+- 保留窗口默认 720 小时（一个月）；对应环境变量为 `RETENTION_HOURS`，最小值为 24。
 - 服务器应使用 systemd、NSSM、pm2 或其他进程管理器自动拉起，并在系统重启后自启。
 - 系统时间请开启 NTP 同步。快照顺序由 `seq` 保证，但 `snapshot_at`、`published_at` 应使用准确时间。
 - 客户端离线超过服务器保留窗口时，超出部分无法恢复；同步结果会通过 `gap: true` 暴露。
+- 看板趋势默认按 24 小时展示，事件页最大窗口为 720 小时；默认保留一个月即可覆盖这些窗口。
 
 ### 1.3 磁盘与网络
 
@@ -62,7 +67,7 @@
 | `PORT` | `8787` | 监听端口 |
 | `HOST` | `127.0.0.1` | 建议保持本机回环，由反向代理或 frpc 对外提供 |
 | `TOKEN` | 空 | API 访问令牌。公网部署必须设置强随机令牌；设置了 `TOKEN` 后所有 `/api/v1/*` 都需要 `Authorization: Bearer <TOKEN>` |
-| `RETENTION_HOURS` | `24` | 快照历史保留小时数，**最小 24**；可以调大 |
+| `RETENTION_HOURS` | `720` | 快照历史保留小时数，**最小 24**；默认一个月 |
 | `REFRESH_MINUTES` | `30` | 来源未设置 `intervalMinutes` 时的默认拉取间隔 |
 | `SOURCES_FILE` | `server/sources.json` | 数据源配置文件路径 |
 | `STATUS_FILE` | `server/status.json` | 来源状态文件路径 |
@@ -162,7 +167,7 @@
 ```bash
 cd network-dashboard/server
 cp sources.example.json sources.json
-TOKEN='请换成一个强随机令牌' HOST=127.0.0.1 PORT=8787 RETENTION_HOURS=24 node server.js
+TOKEN='请换成一个强随机令牌' HOST=127.0.0.1 PORT=8787 RETENTION_HOURS=720 node server.js
 ```
 
 ### Windows PowerShell
@@ -173,7 +178,7 @@ Copy-Item sources.example.json sources.json
 $env:TOKEN = '请换成一个强随机令牌'
 $env:HOST = '127.0.0.1'
 $env:PORT = '8787'
-$env:RETENTION_HOURS = '24'
+$env:RETENTION_HOURS = '720'
 node server.js
 ```
 
@@ -228,15 +233,16 @@ X-Client-Protocol: 1
     "version": "1.0.0",
     "time": "2026-12-26T04:00:00.000Z"
   },
-  "capabilities": ["sources", "snapshots", "snapshot-history"],
-  "retention_hours": 24
+  "capabilities": ["sources", "snapshots", "snapshot-history", "snapshot-window"],
+  "retention_hours": 720
 }
 ```
 
 当前客户端要求：
 
 - `protocol === 1`；
-- `capabilities` 包含 `snapshot-history`。
+- `capabilities` 包含 `snapshot-history`；
+- `snapshot-window` 为可选能力：支持时客户端会按 `since` / `until` 做 12 小时分段渐进同步；不支持时仍可使用 `after_seq` 完整拉取。
 
 缺少 `snapshot-history` 会被客户端判定为不匹配，而不是退化为“只取最新快照”。
 
@@ -279,6 +285,10 @@ X-Client-Protocol: 1
 | `after_seq` | `0` | 非负整数 | 只返回 `seq > after_seq` 的快照 |
 | `limit` | `100` | 1–200 | 单次最多返回的快照批次数 |
 | `item_limit` | `500` | 1–500 | 每个快照最多返回的条目数（按原顺序截取） |
+| `since` | 空 | ISO 时间 | 可选；只返回 `snapshot_at >= since` 的快照 |
+| `until` | 空 | ISO 时间 | 可选；只返回 `snapshot_at <= until` 的快照 |
+
+`since` / `until` 是 `snapshot-window` 能力的一部分。客户端用它们按 12 小时分段拉取历史；不支持时间窗口的旧服务端会得到客户端兼容路径或回退到完整拉取。支持该能力的服务器会在 `meta.capabilities` 中返回 `snapshot-window`。
 
 例如请求 `after_seq=287`、`limit=50` 时，响应示例：
 
@@ -321,6 +331,7 @@ X-Client-Protocol: 1
 - 对一个刚连接且没有本地历史的客户端，`after_seq` 从 `0` 开始；服务器可以从当前 `oldest_seq` 开始返回可用历史，此时 `gap` 可以为 `false`。
 - `history_id` 变化表示服务端历史已重建，客户端必须丢弃本地该来源的服务器数据、从 `oldest_seq - 1` 重新拉取。
 - 客户端必须保存每个来源的 `history_id` 和 `last_seq`；后续请求只带 `after_seq = last_seq`。
+- 客户端会先获取最新 12 小时的快照并立即显示，然后从新到旧按 12 小时分段补齐剩余历史；每拉取一段就写入并刷新界面。整数序号协议的服务器会检查 `seq` 是否连续，缺号时把 `historyGap` 设为 `true`，不会把缺失批次当成空快照。
 
 ### 7.5 `GET /api/v1/sources/{id}/snapshot`（最新一批快捷接口）
 
@@ -494,7 +505,7 @@ WantedBy=multi-user.target
 PORT=8787
 HOST=127.0.0.1
 TOKEN=替换成强随机令牌
-RETENTION_HOURS=24
+RETENTION_HOURS=720
 REFRESH_MINUTES=30
 ```
 
@@ -514,7 +525,7 @@ sudo journalctl -u network-dashboard-server -f
 ```powershell
 nssm install NetworkDashboardServer "C:\Program Files\nodejs\node.exe" "C:\network-dashboard\server\server.js"
 nssm set NetworkDashboardServer AppDirectory "C:\network-dashboard\server"
-nssm set NetworkDashboardServer AppEnvironmentExtra PORT=8787 HOST=127.0.0.1 TOKEN=替换成强随机令牌 RETENTION_HOURS=24
+nssm set NetworkDashboardServer AppEnvironmentExtra PORT=8787 HOST=127.0.0.1 TOKEN=替换成强随机令牌 RETENTION_HOURS=720
 nssm start NetworkDashboardServer
 ```
 
@@ -612,3 +623,4 @@ for (const source of sources.filter((item) => item.enabled !== false)) {
 ---
 
 项目总览：[README.md](README.md) · 隐私政策：[PRIVACY.md](PRIVACY.md) · 许可证：[LICENSE](LICENSE)
+

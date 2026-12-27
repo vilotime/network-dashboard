@@ -148,6 +148,11 @@ contextBridge.exposeInMainWorld('netana', {
       set: (config) => invoke('server:set', config),
       test: (config) => invoke('server:test', config),
       refresh: () => invoke('server:refresh'),
+      sync: () => invoke('server:sync'),
+      cancelSync: () => invoke('server:cancel-sync'),
+      onSyncProgress: (callback) => {
+        ipcRenderer.on('server:sync-progress', (_event, payload) => callback(payload));
+      },
       pickFrpCa: () => invoke('server:pick-frp-ca'),
       pickFrpPath: () => invoke('server:pick-frp-path'),
     },
