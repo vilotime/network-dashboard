@@ -831,11 +831,11 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
   if (grid) option.grid = { ...option.grid, ...grid };
   option.series[0].data = pairs.map(([ts, value]) => [ts, Number(value) || 0]);
   const localMode = renderDataMode !== 'server';
+  // 本地和服务器模式都保留补间动画：同一系列合并更新，切换来源时曲线平滑过渡。
+  option.animationDuration = 450;
+  option.animationDurationUpdate = 400;
+  option.animationEasingUpdate = 'cubicOut';
   if (localMode) {
-    // 本地模式保留补间动画修复：同一条 series 合并更新，切换事件时曲线平滑过渡。
-    option.animationDuration = 450;
-    option.animationDurationUpdate = 400;
-    option.animationEasingUpdate = 'cubicOut';
     // 时间刻度在窄卡片/短时间范围下自动隐藏重叠项，避免 22:0022:0222:04… 挤在一起。
     option.xAxis.axisLabel.hideOverlap = true;
     const node = document.getElementById(id);
@@ -869,17 +869,15 @@ function lineChart(id, pairs, color, grid, rawPairs, xRange) {
     option.xAxis.min = xRange.start;
     option.xAxis.max = xRange.end;
   }
-  // 服务器模式保持 network-ana-desktop 原版的 notMerge 更新；本地模式走合并更新以保留动画。
-  // 本地柱状图切换回折线时不能合并，否则 ECharts 会保留旧 series 类型。
-  let notMerge = !localMode;
-  if (localMode) {
-    try {
-      const current = chart.getOption();
-      const prevType = current && current.series && current.series[0] && current.series[0].type;
-      notMerge = prevType === 'bar';
-    } catch (_err) {
-      notMerge = false;
-    }
+  // 同类型系列合并更新以保留补间动画；只有从柱子等其他类型切回折线时才整体重建，
+  // 否则 ECharts 会保留旧的 series 类型。
+  let notMerge = false;
+  try {
+    const current = chart.getOption();
+    const prevType = current && current.series && current.series[0] && current.series[0].type;
+    notMerge = !!prevType && prevType !== 'line';
+  } catch (_err) {
+    notMerge = false;
   }
   chart.setOption(option, notMerge);
 }
@@ -1664,8 +1662,11 @@ function barChart(id, items, color) {
   if (!chart) { chartEmpty(id, 'ECharts 未加载'); return; }
   if (!items || !items.length) { chart.clear(); chartEmpty(id, '暂无数据'); return; }
   const top = items.slice(0, 12).reverse();
-  chart.setOption({
+  const option = {
     backgroundColor: 'transparent',
+    animationDuration: 450,
+    animationDurationUpdate: 400,
+    animationEasingUpdate: 'cubicOut',
     grid: { left: 10, right: 26, top: 10, bottom: 8, containLabel: true },
     tooltip: {
       trigger: 'axis',
@@ -1689,7 +1690,17 @@ function barChart(id, items, color) {
       barMaxWidth: 14,
       itemStyle: { color: color || '#4ade80', borderRadius: [0, 4, 4, 0] },
     }],
-  }, true);
+  };
+  // 同类型柱子合并更新，切来源/切词频时保持过渡动画；跨图表类型才整体重建。
+  let notMerge = false;
+  try {
+    const current = chart.getOption();
+    const prevType = current && current.series && current.series[0] && current.series[0].type;
+    notMerge = !!prevType && prevType !== 'bar';
+  } catch (_err) {
+    notMerge = false;
+  }
+  chart.setOption(option, notMerge);
 }
 
 function renderMetrics(containerId, items) {
@@ -2022,23 +2033,28 @@ async function refreshSourceCharts() {
       .then((trend) => {
         if (token !== chartsRefreshToken || !trend) return;
         dashboard = { ...(dashboard || {}), trend };
-        redrawChartsAndWords();
+        redrawTrendChart();
       }),
     window.netana.get(`/api/words?source=${srcEnc}&scope=${scopeEnc}&limit=120`)
       .then((payload) => {
         if (token !== chartsRefreshToken || !payload) return;
         const words = payload.words || [];
         dashboard = { ...(dashboard || {}), words, cloud: words.slice(0, 60), segmenter: payload.segmenter || '' };
-        redrawChartsAndWords();
+        redrawWordsChart();
       }),
   ];
   await Promise.allSettled(jobs);
 }
 
-// 只重画趋势/高频词/词云三块（榜单、指标、数据源概览不动，它们和"源"关系不大）
-function redrawChartsAndWords() {
+// 只重画趋势/高频词各自的部分，避免两个接口先后返回时把另一张图重复重绘两次。
+function redrawTrendChart() {
   if (currentPage !== 'dashboard') return;
   drawnDashboard.trend = '';
+  renderDashboard();
+}
+
+function redrawWordsChart() {
+  if (currentPage !== 'dashboard') return;
   drawnDashboard.words = '';
   renderDashboard();
 }
