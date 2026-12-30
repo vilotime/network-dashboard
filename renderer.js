@@ -545,6 +545,7 @@ function statusKey(level) {
 // 低层渲染：文字由调用方给（瞬时提示用），圆点颜色仍按 level 走
 function setStatus(level, detail) {
   const node = $('#status');
+  if (!node) return;
   const key = statusKey(level);
   node.className = `status--${key}`;
   node.textContent = detail || STATUS_LABEL[key];
@@ -559,6 +560,7 @@ function applyStatus(level, detail) {
   const key = statusKey(level);
   stableStatus = { level: key, detail: detail || '' };
   const node = $('#status');
+  if (!node) return;
   node.className = `status--${key}`;
   node.textContent = STATUS_LABEL[key];          // 只显示 实时 / 加载中 / 连接失败
 }
@@ -569,6 +571,7 @@ let flashTimer = null;
 function flashStatus(level, detail, ms = 2000) {
   const key = statusKey(level);
   const node = $('#status');
+  if (!node) return;
   node.className = `status--${key}`;
   // 状态区永远只显示 实时 / 加载中 / 连接失败 三个词；操作反馈不写进顶栏文字
   node.textContent = STATUS_LABEL[key];
@@ -2180,7 +2183,7 @@ function formatCollectedAt(text) {
 
 function renderUpdatedAt() {
   const data = dashboard || {};
-  $('#updated').textContent = formatCollectedAt(data.generated_at);
+  if ($('#updated')) $('#updated').textContent = formatCollectedAt(data.generated_at);
 }
 
 // 首帧就绪：第一块真实内容画完之后隐藏启动加载页，并通知主进程兜底显示窗口。
@@ -4534,7 +4537,6 @@ function switchPage(name) {
   if (name === 'rank') loadLeaderboardPage();
   if (name === 'notice') loadNoticeList();
   // 先按已知授权状态套一遍卡片显隐（同步），再异步读设置：否则卡片会先全显示再收起
-  if (name === 'settings') applyAccess();
   if (name === 'settings') loadSettingsPage();
   // 切回看板：默认筛选下用最新推送数据直接重绘；用户改过筛选条件时
   // （数据源 / Top N / 词频范围）必须按当前条件重新拉取——
@@ -4677,6 +4679,7 @@ async function refreshDndCard() {
 let settingsSnapshot = null;   // 上次读到的设置：再次进入设置页先用它铺满，避免"先空后填"的加载痕迹
 
 function renderSettingsPage(data) {
+  if (!$('#conn-mode')) return;       // 旧设置页已移除
   const mode = (data && data.connectionMode) === 'ssh' ? 'ssh' : 'tunnel';
   $('#conn-mode').value = mode;
   refreshDropdown('conn-mode');
@@ -4713,6 +4716,7 @@ function renderSettingsPage(data) {
 }
 
 async function loadSettingsPage() {
+  if (!$('#api-key-input')) return;   // 旧设置页已移除
   // 再次进入设置页：先用上次快照同步铺满，避免出现「— / 空卡片」的加载痕迹
   if (settingsSnapshot) renderSettingsPage(settingsSnapshot);
   try {
@@ -5660,9 +5664,11 @@ function applyAccess() {
       if (currentPage !== 'settings') switchPage('settings');
       return;
     }
-    $('#restricted-title').textContent = (RESTRICTED_TEXT[accessState] || RESTRICTED_TEXT.unauthorized)[0];
+    if ($('#restricted-title')) {
+      $('#restricted-title').textContent = (RESTRICTED_TEXT[accessState] || RESTRICTED_TEXT.unauthorized)[0];
+    }
     // 申请入口关闭时按钮仍可点：点提交后弹窗说明「申请已关闭」的原因
-    $('#apply-submit').disabled = false;
+    if ($('#apply-submit')) $('#apply-submit').disabled = false;
     if (currentPage !== 'settings') switchPage('settings');
     return;
   }
@@ -7501,23 +7507,6 @@ document.addEventListener('DOMContentLoaded', () => {
     applyStatus(level, detail);          // 主进程的状态是"真实状态"，页面提示结束后要回到它
   });
 
-  // 版本过旧：服务端 426 时（并且主动比对 /api/health）弹一次提醒
-  if (window.netana.onOutdated) {
-    window.netana.onOutdated(() => { checkServerVersion(); });
-  }
-  checkServerVersion();
-  // 服务器繁忙（终端通道占满）：弹窗 + 锁定，恢复后自动解锁
-  if (window.netana.onBusy) {
-    window.netana.onBusy((payload) => {
-      if (payload && payload.busy === false) clearBusyState();
-      else showBusyNotice(payload && payload.detail);
-    });
-  }
-  if ($('#busy-close')) $('#busy-close').addEventListener('click', closeBusyNotice);
-  if ($('#busy-mask')) $('#busy-mask').addEventListener('click', closeBusyNotice);
-  if ($('#outdated-close')) $('#outdated-close').addEventListener('click', closeOutdatedNotice);
-  if ($('#outdated-mask')) $('#outdated-mask').addEventListener('click', closeOutdatedNotice);
-
   // 自绘提示气泡（替换原生 title 的方角灰底提示）
   initTooltips();
 
@@ -7581,10 +7570,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // 立即刷新：吸顶 header 右上角，触发当前页面的数据重拉
-  $('#refresh').addEventListener('click', refreshCurrentPage);
+  $('#refresh')?.addEventListener('click', refreshCurrentPage);
 
   // 数据源 / 词频范围 / Top N
-  $('#source-select').addEventListener('change', async (event) => {
+  $('#source-select')?.addEventListener('change', async (event) => {
     source = event.target.value;
     // 榜单：本地字典当场换（服务端随 /api/hotlists 一次性给的），不用等请求
     renderDashboard();
@@ -7607,140 +7596,113 @@ document.addEventListener('DOMContentLoaded', () => {
     // 图表/词频/词云：两个轻量接口并行，谁先回来先画谁
     refreshSourceCharts().finally(finishScroll);
   });
-  $('#scope-select').addEventListener('change', async (event) => {
+  $('#scope-select')?.addEventListener('change', async (event) => {
     scope = event.target.value;
     await reloadDashboardTop();
   });
-  $('#topn').addEventListener('input', (event) => {
+  $('#topn')?.addEventListener('input', (event) => {
     topN = Number(event.target.value);
     $('#topn-value').textContent = String(topN);
     syncRangeFill(event.target);
   });
-  $('#topn').addEventListener('change', () => loadDashboard());
+  $('#topn')?.addEventListener('change', () => loadDashboard());
   initRanges();
   initAutoHideScrollbars();
 
   // 事件页控件
   if ($('#events-rows')) {
-    $('#events-rows').addEventListener('scroll', scheduleEventVirtualRender, { passive: true });
+    $('#events-rows')?.addEventListener('scroll', scheduleEventVirtualRender, { passive: true });
     window.addEventListener('resize', scheduleEventVirtualRender);
   }
-  $('#events-hours').addEventListener('change', () => {
+  $('#events-hours')?.addEventListener('change', () => {
     eventsRevealAll = false;
     loadEvents();
   });
-  $('#events-limit').addEventListener('change', () => {
+  $('#events-limit')?.addEventListener('change', () => {
     eventsRevealAll = false;
     // 「全部」要重新问服务端要全量（默认只回 400 条）；切成 20/50/100 用本地已有数据即可
     if (eventsLimit() === 0) loadEvents();
     else renderEventsList();
   });
-  $('#events-search').addEventListener('input', (event) => {
+  $('#events-search')?.addEventListener('input', (event) => {
     eventsQuery = event.target.value.trim();
     renderEventsList();
   });
-  $('#events-dynamic').addEventListener('change', () => {
+  $('#events-dynamic')?.addEventListener('change', () => {
     eventsRevealAll = false;
     loadEvents();
   });
-  $('#analyze-btn').addEventListener('click', analyzeCurrentEvent);
-  $('#similar-btn').addEventListener('click', openSimilar);
-  $('#merge-btn').addEventListener('click', () => startMergeEdit({ type: 'create' }));
-  $('#append-btn').addEventListener('click', () => startMergeEdit({
+  $('#analyze-btn')?.addEventListener('click', analyzeCurrentEvent);
+  $('#similar-btn')?.addEventListener('click', openSimilar);
+  $('#merge-btn')?.addEventListener('click', () => startMergeEdit({ type: 'create' }));
+  $('#append-btn')?.addEventListener('click', () => startMergeEdit({
     type: 'append',
     targetId: $('#append-select').value,
     title: $('#append-select').selectedOptions[0]?.textContent || '',
   }));
-  $('#merge-confirm-btn').addEventListener('click', confirmMerge);
-  $('#merge-back-btn').addEventListener('click', showMergePick);
+  $('#merge-confirm-btn')?.addEventListener('click', confirmMerge);
+  $('#merge-back-btn')?.addEventListener('click', showMergePick);
 
   // 自定义事件页控件
-  $('#custom-search').addEventListener('input', (event) => {
+  $('#custom-search')?.addEventListener('input', (event) => {
     customQuery = event.target.value.trim();
     renderCustomList();
   });
-  $('#custom-edit-btn').addEventListener('click', openTimelineDrawer);
-  $('#timeline-drawer-cancel').addEventListener('click', drawerClose);
-  $('#timeline-drawer-save').addEventListener('click', drawerSave);
-  $('#timeline-drawer-mask').addEventListener('click', drawerClose);
-  $('#similar-drawer-mask').addEventListener('click', closeSimilarModal);
-  // 免责声明：首次启动的确认框只能点「我已知晓」；回看模式可以点遮罩/Esc 关闭
-  $('#notice-ok').addEventListener('click', acceptNotice);
-  $('#notice-close').addEventListener('click', closeNotice);
-  $('#notice-mask').addEventListener('click', () => {
-    if ($('#notice-close').style.display !== 'none') closeNotice();
-  });
-  $('#notice-link').addEventListener('click', () => openNotice(false));
+  $('#custom-edit-btn')?.addEventListener('click', openTimelineDrawer);
+  $('#timeline-drawer-cancel')?.addEventListener('click', drawerClose);
+  $('#timeline-drawer-save')?.addEventListener('click', drawerSave);
+  $('#timeline-drawer-mask')?.addEventListener('click', drawerClose);
+  $('#similar-drawer-mask')?.addEventListener('click', closeSimilarModal);
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
-    if ($('#notice-modal').classList.contains('open')) {
-      if ($('#notice-close').style.display !== 'none') closeNotice();
-      return;
-    }
-    if ($('#timeline-drawer').classList.contains('open')) drawerClose();
-    else if ($('#similar-modal').classList.contains('open')) closeSimilarModal();
-    else if ($('#admin-add-drawer').classList.contains('open')) closeSideDrawer('admin-add');
-    else if ($('#admin-apply-drawer').classList.contains('open')) closeSideDrawer('admin-apply');
-    else if ($('#admin-dev-drawer').classList.contains('open')) closeSideDrawer('admin-dev');
-    else if ($('#admin-log-drawer').classList.contains('open')) closeSideDrawer('admin-log');
+    if ($('#timeline-drawer') && $('#timeline-drawer').classList.contains('open')) drawerClose();
+    else if ($('#similar-modal') && $('#similar-modal').classList.contains('open')) closeSimilarModal();
   });
-  maybeShowNotice();          // 首次启动 / notice.txt 有更新时弹一次
-  initWatermark();            // 溯源水印：本机设备码 + 当天日期，斜排铺满窗口
-  // 主界面在首次授权状态回来前保持隐藏：拉回来就显示（loadAccess 内部恢复）；
-  // 兜底 3 秒后无论如何先显示，避免 /api/me 卡住时界面一直空着
-  accessPendingTimer = window.setTimeout(clearAccessPending, 3000);
-  loadAccess();               // 拉服务端授权状态：未授权只显示设置页、管理员多一个授权管理
-  startAccessWatch();         // 之后每 20 秒复查一次：停用/放行都当场生效，不用重启
-  // 主进程收到 403（被停用 / 移出名单）时会喊一声，立刻复查，不必等下一次轮询
-  if (window.netana.onAccessCheck) {
-    window.netana.onAccessCheck(() => { loadAccess(); });
-  }
-
   // ---- 授权申请（未授权设备用） ----
-  $('#apply-submit').addEventListener('click', submitApply);
-  if ($('#applymsg-ok')) $('#applymsg-ok').addEventListener('click', closeApplyResultModal);
-  if ($('#applymsg-mask')) $('#applymsg-mask').addEventListener('click', closeApplyResultModal);
+  $('#apply-submit')?.addEventListener('click', submitApply);
+  if ($('#applymsg-ok')) $('#applymsg-ok')?.addEventListener('click', closeApplyResultModal);
+  if ($('#applymsg-mask')) $('#applymsg-mask')?.addEventListener('click', closeApplyResultModal);
   // 续期申请（普通成员，剩余 ≤ 7 天时才有这个入口）
   // 续期申请：按钮只负责弹窗，弹窗里填理由后点「确定」提交
-  if ($('#renew-apply')) $('#renew-apply').addEventListener('click', openRenewModal);
-  if ($('#renew-cancel')) $('#renew-cancel').addEventListener('click', closeRenewModal);
-  if ($('#renew-mask')) $('#renew-mask').addEventListener('click', closeRenewModal);
-  if ($('#renew-submit')) $('#renew-submit').addEventListener('click', submitRenewApply);
+  if ($('#renew-apply')) $('#renew-apply')?.addEventListener('click', openRenewModal);
+  if ($('#renew-cancel')) $('#renew-cancel')?.addEventListener('click', closeRenewModal);
+  if ($('#renew-mask')) $('#renew-mask')?.addEventListener('click', closeRenewModal);
+  if ($('#renew-submit')) $('#renew-submit')?.addEventListener('click', submitRenewApply);
   if ($('#renew-reason')) {
-    $('#renew-reason').addEventListener('keydown', (event) => {
+    $('#renew-reason')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') submitRenewApply();
     });
   }
-  $('#apply-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') submitApply(); });
-  $('#apply-reason').addEventListener('keydown', (event) => { if (event.key === 'Enter') submitApply(); });
+  $('#apply-name')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') submitApply(); });
+  $('#apply-reason')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') submitApply(); });
 
   // ---- 授权管理（管理员 + SSH 模式） ----
-  $('#admin-refresh').addEventListener('click', loadAdminPage);
-  $('#admin-add-submit').addEventListener('click', adminAddDevice);
-  $('#admin-apply-enabled').addEventListener('change', (event) => adminToggleSetting('applyEnabled', event.target.checked));
-  $('#admin-all-suspended').addEventListener('change', (event) => adminToggleSetting('allSuspended', event.target.checked));
+  $('#admin-refresh')?.addEventListener('click', loadAdminPage);
+  $('#admin-add-submit')?.addEventListener('click', adminAddDevice);
+  $('#admin-apply-enabled')?.addEventListener('change', (event) => adminToggleSetting('applyEnabled', event.target.checked));
+  $('#admin-all-suspended')?.addEventListener('change', (event) => adminToggleSetting('allSuspended', event.target.checked));
   // 添加设备 / 待审批申请：都做成右侧栏
-  $('#admin-add-open').addEventListener('click', adminOpenAddDrawer);
-  $('#admin-add-cancel').addEventListener('click', () => closeSideDrawer('admin-add'));
-  $('#admin-add-mask').addEventListener('click', () => closeSideDrawer('admin-add'));
-  $('#admin-add-code').addEventListener('keydown', (event) => { if (event.key === 'Enter') adminAddDevice(); });
-  $('#admin-apply-open').addEventListener('click', adminOpenApplyDrawer);
-  $('#admin-apply-close').addEventListener('click', () => closeSideDrawer('admin-apply'));
-  $('#admin-apply-mask').addEventListener('click', () => closeSideDrawer('admin-apply'));
+  $('#admin-add-open')?.addEventListener('click', adminOpenAddDrawer);
+  $('#admin-add-cancel')?.addEventListener('click', () => closeSideDrawer('admin-add'));
+  $('#admin-add-mask')?.addEventListener('click', () => closeSideDrawer('admin-add'));
+  $('#admin-add-code')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') adminAddDevice(); });
+  $('#admin-apply-open')?.addEventListener('click', adminOpenApplyDrawer);
+  $('#admin-apply-close')?.addEventListener('click', () => closeSideDrawer('admin-apply'));
+  $('#admin-apply-mask')?.addEventListener('click', () => closeSideDrawer('admin-apply'));
   // 单台设备抽屉（表格里每行只有「管理」一个按钮）
-  $('#admin-dev-save').addEventListener('click', adminSaveDevice);
-  $('#admin-dev-cancel').addEventListener('click', () => closeSideDrawer('admin-dev'));
-  $('#admin-dev-mask').addEventListener('click', () => closeSideDrawer('admin-dev'));
-  $('#admin-dev-toggle').addEventListener('click', adminToggleDevice);
-  $('#admin-dev-remove').addEventListener('click', adminRemoveDevice);
-  $('#admin-dev-role').addEventListener('change', (event) => syncAdminDaysLock(event.target.value, $('#admin-dev-days')));
-  $('#admin-add-role').addEventListener('change', (event) => syncAdminDaysLock(event.target.value, $('#admin-add-days'), '留空不添加，0 = 永久'));
+  $('#admin-dev-save')?.addEventListener('click', adminSaveDevice);
+  $('#admin-dev-cancel')?.addEventListener('click', () => closeSideDrawer('admin-dev'));
+  $('#admin-dev-mask')?.addEventListener('click', () => closeSideDrawer('admin-dev'));
+  $('#admin-dev-toggle')?.addEventListener('click', adminToggleDevice);
+  $('#admin-dev-remove')?.addEventListener('click', adminRemoveDevice);
+  $('#admin-dev-role')?.addEventListener('change', (event) => syncAdminDaysLock(event.target.value, $('#admin-dev-days')));
+  $('#admin-add-role')?.addEventListener('change', (event) => syncAdminDaysLock(event.target.value, $('#admin-add-days'), '留空不添加，0 = 永久'));
   // 通知推送抽屉
-  $('#admin-notice-open').addEventListener('click', openNoticeDrawer);
-  $('#admin-notice-close').addEventListener('click', () => closeSideDrawer('admin-notice'));
-  $('#admin-notice-mask').addEventListener('click', () => closeSideDrawer('admin-notice'));
-  $('#admin-notice-new').addEventListener('click', () => showNoticeEditor(true));
-  $('#admin-notice-send').addEventListener('click', () => {
+  $('#admin-notice-open')?.addEventListener('click', openNoticeDrawer);
+  $('#admin-notice-close')?.addEventListener('click', () => closeSideDrawer('admin-notice'));
+  $('#admin-notice-mask')?.addEventListener('click', () => closeSideDrawer('admin-notice'));
+  $('#admin-notice-new')?.addEventListener('click', () => showNoticeEditor(true));
+  $('#admin-notice-send')?.addEventListener('click', () => {
     // 任何没被内部 catch 住的异常也要让用户看见，别静默失败
     sendNotice().catch((err) => {
       noticeTip('err', `发送失败：${(err && err.message) || '未知原因'}`);
@@ -7760,14 +7722,14 @@ document.addEventListener('DOMContentLoaded', () => {
       await loadNoticeHistory();
     });
   }
-  $('#admin-notice-all').addEventListener('change', (event) => {
+  $('#admin-notice-all')?.addEventListener('change', (event) => {
     noticeTargetBoxes().forEach((b) => { b.checked = !!event.target.checked; });
   });
   // 请求日志抽屉
-  $('#admin-log-close').addEventListener('click', () => closeSideDrawer('admin-log'));
-  $('#admin-log-mask').addEventListener('click', () => closeSideDrawer('admin-log'));
-  $('#admin-dev-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') adminSaveDevice(); });
-  $('#admin-dev-days').addEventListener('keydown', (event) => { if (event.key === 'Enter') adminSaveDevice(); });
+  $('#admin-log-close')?.addEventListener('click', () => closeSideDrawer('admin-log'));
+  $('#admin-log-mask')?.addEventListener('click', () => closeSideDrawer('admin-log'));
+  $('#admin-dev-name')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') adminSaveDevice(); });
+  $('#admin-dev-days')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') adminSaveDevice(); });
 
   // ---- 时长榜 / 使用统计 ----
   document.querySelectorAll('#rank-window .seg-btn').forEach((btn) => {
@@ -7779,17 +7741,17 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // ---- 终端档案：称号后缀 / 置顶 / 全服广播（设置页「称号特权」链接行）----
-  if ($('#profile-suffix-row')) $('#profile-suffix-row').addEventListener('click', openSuffixModal);
-  if ($('#suffix-cancel')) $('#suffix-cancel').addEventListener('click', closeSuffixModal);
-  if ($('#suffix-mask')) $('#suffix-mask').addEventListener('click', closeSuffixModal);
-  if ($('#suffix-submit')) $('#suffix-submit').addEventListener('click', submitSuffix);
+  if ($('#profile-suffix-row')) $('#profile-suffix-row')?.addEventListener('click', openSuffixModal);
+  if ($('#suffix-cancel')) $('#suffix-cancel')?.addEventListener('click', closeSuffixModal);
+  if ($('#suffix-mask')) $('#suffix-mask')?.addEventListener('click', closeSuffixModal);
+  if ($('#suffix-submit')) $('#suffix-submit')?.addEventListener('click', submitSuffix);
   if ($('#suffix-input')) {
-    $('#suffix-input').addEventListener('keydown', (event) => {
+    $('#suffix-input')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') submitSuffix();
     });
   }
   if ($('#profile-top')) {
-    $('#profile-top').addEventListener('click', async () => {
+    $('#profile-top')?.addEventListener('click', async () => {
       try {
         await window.netana.post('/api/activity/top', {});
         flashStatus('live', '已置顶时长榜（24 小时）');
@@ -7800,16 +7762,16 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   if ($('#profile-broadcast')) {
-    $('#profile-broadcast').addEventListener('click', openBroadcast);
+    $('#profile-broadcast')?.addEventListener('click', openBroadcast);
   }
-  if ($('#profile-titles')) $('#profile-titles').addEventListener('click', openTitles);
-  if ($('#titles-close')) $('#titles-close').addEventListener('click', closeTitles);
-  if ($('#titles-mask')) $('#titles-mask').addEventListener('click', closeTitles);
-  if ($('#broadcast-cancel')) $('#broadcast-cancel').addEventListener('click', closeBroadcast);
-  if ($('#broadcast-mask')) $('#broadcast-mask').addEventListener('click', closeBroadcast);
-  if ($('#broadcast-send')) $('#broadcast-send').addEventListener('click', sendBroadcast);
+  if ($('#profile-titles')) $('#profile-titles')?.addEventListener('click', openTitles);
+  if ($('#titles-close')) $('#titles-close')?.addEventListener('click', closeTitles);
+  if ($('#titles-mask')) $('#titles-mask')?.addEventListener('click', closeTitles);
+  if ($('#broadcast-cancel')) $('#broadcast-cancel')?.addEventListener('click', closeBroadcast);
+  if ($('#broadcast-mask')) $('#broadcast-mask')?.addEventListener('click', closeBroadcast);
+  if ($('#broadcast-send')) $('#broadcast-send')?.addEventListener('click', sendBroadcast);
   if ($('#broadcast-text')) {
-    $('#broadcast-text').addEventListener('keydown', (event) => {
+    $('#broadcast-text')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') sendBroadcast();
     });
   }
@@ -7829,7 +7791,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   if ($('#update-close')) {
-    $('#update-close').addEventListener('click', () => {
+    $('#update-close')?.addEventListener('click', () => {
       const mask = $('#update-mask');
       const modal = $('#update-modal');
       if (!mask || !modal) return;
@@ -7855,9 +7817,9 @@ document.addEventListener('DOMContentLoaded', () => {
   if (window.netana.notice && window.netana.notice.list) {
     window.netana.notice.list().then((items) => applyNoticeItems(items)).catch(() => {});
   }
-  if ($('#notice-view-close')) $('#notice-view-close').addEventListener('click', closeNoticeView);
-  if ($('#notice-view-submit')) $('#notice-view-submit').addEventListener('click', submitNoticeView);
-  if ($('#notice-view-mask')) $('#notice-view-mask').addEventListener('click', closeNoticeView);
+  if ($('#notice-view-close')) $('#notice-view-close')?.addEventListener('click', closeNoticeView);
+  if ($('#notice-view-submit')) $('#notice-view-submit')?.addEventListener('click', submitNoticeView);
+  if ($('#notice-view-mask')) $('#notice-view-mask')?.addEventListener('click', closeNoticeView);
   document.querySelectorAll('#notice-window .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       noticeWindow = btn.dataset.win === 'all' ? 'all' : 'week';
@@ -7874,7 +7836,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ---- 水印开关（管理员） ----
-  $('#watermark-save').addEventListener('click', async () => {
+  $('#watermark-save')?.addEventListener('click', async () => {
     const mode = $('#watermark-mode').value === 'off' ? 'off' : 'on';
     try {
       await window.netana.settings.setWatermark(mode);
@@ -7886,19 +7848,19 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   // ---- 勿扰模式（状态在服务端：存到期时间，到点自动结束）----
   if ($('#dnd-mode')) {
-    $('#dnd-mode').addEventListener('change', () => {
+    $('#dnd-mode')?.addEventListener('change', () => {
       const hours = $('#dnd-hours');
       if (hours) hours.hidden = $('#dnd-mode').value !== 'custom';
     });
     // 小时输入框里按回车 = 点保存（避免以为"回车提交"了其实没提交）
     if ($('#dnd-hours')) {
-      $('#dnd-hours').addEventListener('keydown', (event) => {
+      $('#dnd-hours')?.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && $('#dnd-save')) $('#dnd-save').click();
       });
     }
   }
   if ($('#dnd-save')) {
-    $('#dnd-save').addEventListener('click', async () => {
+    $('#dnd-save')?.addEventListener('click', async () => {
       const mode = $('#dnd-mode').value || 'off';
       const rawHours = Number(($('#dnd-hours') || {}).value) || 0;
       const hoursVal = Math.max(1, Math.min(24, Math.round(rawHours || 1)));
@@ -7927,27 +7889,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   // ---- 勿扰模式 ---- 已在上面的 dnd-save 处理
-  $('#custom-similar-btn').addEventListener('click', openCustomSimilar);
-  $('#custom-append-btn').addEventListener('click', doCustomAppend);
-  $('#custom-analyze-btn').addEventListener('click', analyzeCustomEvent);
+  $('#custom-similar-btn')?.addEventListener('click', openCustomSimilar);
+  $('#custom-append-btn')?.addEventListener('click', doCustomAppend);
+  $('#custom-analyze-btn')?.addEventListener('click', analyzeCustomEvent);
 
   // 设置页控件
-  $('#conn-save').addEventListener('click', saveConnectionSettings);
-  $('#ssh-host-save').addEventListener('click', saveConnectionSettings);
+  $('#conn-save')?.addEventListener('click', saveConnectionSettings);
+  $('#ssh-host-save')?.addEventListener('click', saveConnectionSettings);
   // API Key：卡片只显示状态，修改走弹窗（保存到本机，无需审核）
-  if ($('#api-key-edit')) $('#api-key-edit').addEventListener('click', openApiKeyModal);
-  if ($('#apikey-cancel')) $('#apikey-cancel').addEventListener('click', closeApiKeyModal);
-  if ($('#apikey-mask')) $('#apikey-mask').addEventListener('click', closeApiKeyModal);
-  if ($('#apikey-submit')) $('#apikey-submit').addEventListener('click', saveApiKey);
+  if ($('#api-key-edit')) $('#api-key-edit')?.addEventListener('click', openApiKeyModal);
+  if ($('#apikey-cancel')) $('#apikey-cancel')?.addEventListener('click', closeApiKeyModal);
+  if ($('#apikey-mask')) $('#apikey-mask')?.addEventListener('click', closeApiKeyModal);
+  if ($('#apikey-submit')) $('#apikey-submit')?.addEventListener('click', saveApiKey);
   // 设备名称：修改走弹窗，提交后进管理员审批
-  if ($('#device-name-edit')) $('#device-name-edit').addEventListener('click', openRenameModal);
-  if ($('#rename-cancel')) $('#rename-cancel').addEventListener('click', closeRenameModal);
-  if ($('#rename-mask')) $('#rename-mask').addEventListener('click', closeRenameModal);
-  if ($('#rename-submit')) $('#rename-submit').addEventListener('click', submitRename);
+  if ($('#device-name-edit')) $('#device-name-edit')?.addEventListener('click', openRenameModal);
+  if ($('#rename-cancel')) $('#rename-cancel')?.addEventListener('click', closeRenameModal);
+  if ($('#rename-mask')) $('#rename-mask')?.addEventListener('click', closeRenameModal);
+  if ($('#rename-submit')) $('#rename-submit')?.addEventListener('click', submitRename);
   // 勿扰模式：使用偏好行里的「设置」打开弹窗
-  if ($('#dnd-edit')) $('#dnd-edit').addEventListener('click', openDndModal);
-  if ($('#dnd-cancel')) $('#dnd-cancel').addEventListener('click', closeDndModal);
-  if ($('#dnd-mask')) $('#dnd-mask').addEventListener('click', closeDndModal);
+  if ($('#dnd-edit')) $('#dnd-edit')?.addEventListener('click', openDndModal);
+  if ($('#dnd-cancel')) $('#dnd-cancel')?.addEventListener('click', closeDndModal);
+  if ($('#dnd-mask')) $('#dnd-mask')?.addEventListener('click', closeDndModal);
   // 只读展示行（设备名称 / 设备码 / API Key）：点上去不选中文字、不出亮边
   document.querySelectorAll('.settings-item .item-input').forEach((el) => {
     el.addEventListener('mousedown', (event) => event.preventDefault());
@@ -7969,8 +7931,8 @@ function flashCopiedLabel(btn) {
   // 内测群：点群号本身就是复制（不再单独摆复制按钮），点完不选中文字、不弹任何提示
   if ($('#qq-group')) {
     // 阻止 mousedown 默认行为，避免只读输入框出现蓝色选中焦点
-    $('#qq-group').addEventListener('mousedown', (event) => event.preventDefault());
-    $('#qq-group').addEventListener('click', async () => {
+    $('#qq-group')?.addEventListener('mousedown', (event) => event.preventDefault());
+    $('#qq-group')?.addEventListener('click', async () => {
       const group = String($('#qq-group').value || '').trim();
       if (!group) { flashStatus('error', '群号还没就绪'); return; }
       const res = await window.netana.copyText(group);
@@ -7980,38 +7942,38 @@ function flashCopiedLabel(btn) {
   }
   // 版本号右边的「我要留言」：弹留言框，提交后服务端发到管理员邮箱（每台设备 24h 最多 5 条）
   if ($('#app-version-msg')) {
-    $('#app-version-msg').addEventListener('click', openMessage);
+    $('#app-version-msg')?.addEventListener('click', openMessage);
   }
-  if ($('#msg-cancel')) $('#msg-cancel').addEventListener('click', closeMessage);
-  if ($('#msg-mask')) $('#msg-mask').addEventListener('click', closeMessage);
-  if ($('#msg-send')) $('#msg-send').addEventListener('click', sendMessage);
+  if ($('#msg-cancel')) $('#msg-cancel')?.addEventListener('click', closeMessage);
+  if ($('#msg-mask')) $('#msg-mask')?.addEventListener('click', closeMessage);
+  if ($('#msg-send')) $('#msg-send')?.addEventListener('click', sendMessage);
   // 数据迁移：关于里的「数据迁移」行，弹窗填目标设备 + 理由，管理员审核后生效
-  if ($('#migrate-link')) $('#migrate-link').addEventListener('click', openMigrateModal);
-  if ($('#migrate-cancel')) $('#migrate-cancel').addEventListener('click', closeMigrateModal);
-  if ($('#migrate-mask')) $('#migrate-mask').addEventListener('click', closeMigrateModal);
-  if ($('#migrate-submit')) $('#migrate-submit').addEventListener('click', submitMigrate);
+  if ($('#migrate-link')) $('#migrate-link')?.addEventListener('click', openMigrateModal);
+  if ($('#migrate-cancel')) $('#migrate-cancel')?.addEventListener('click', closeMigrateModal);
+  if ($('#migrate-mask')) $('#migrate-mask')?.addEventListener('click', closeMigrateModal);
+  if ($('#migrate-submit')) $('#migrate-submit')?.addEventListener('click', submitMigrate);
   if ($('#migrate-reason')) {
-    $('#migrate-reason').addEventListener('keydown', (event) => {
+    $('#migrate-reason')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') submitMigrate();
     });
   }
   // 系统维护：管理员设置维护时间段；锁定态终端弹「系统维护」提示
-  if ($('#maint-edit')) $('#maint-edit').addEventListener('click', openMaintModal);
-  if ($('#maint-cancel')) $('#maint-cancel').addEventListener('click', closeMaintModal);
-  if ($('#maint-mask')) $('#maint-mask').addEventListener('click', closeMaintModal);
-  if ($('#maint-submit')) $('#maint-submit').addEventListener('click', submitMaint);
-  if ($('#maint-clear')) $('#maint-clear').addEventListener('click', clearMaint);
-  if ($('#maint-start')) $('#maint-start').addEventListener('click', () => openMaintPicker('start'));
-  if ($('#maint-end')) $('#maint-end').addEventListener('click', () => openMaintPicker('end'));
+  if ($('#maint-edit')) $('#maint-edit')?.addEventListener('click', openMaintModal);
+  if ($('#maint-cancel')) $('#maint-cancel')?.addEventListener('click', closeMaintModal);
+  if ($('#maint-mask')) $('#maint-mask')?.addEventListener('click', closeMaintModal);
+  if ($('#maint-submit')) $('#maint-submit')?.addEventListener('click', submitMaint);
+  if ($('#maint-clear')) $('#maint-clear')?.addEventListener('click', clearMaint);
+  if ($('#maint-start')) $('#maint-start')?.addEventListener('click', () => openMaintPicker('start'));
+  if ($('#maint-end')) $('#maint-end')?.addEventListener('click', () => openMaintPicker('end'));
   if ($('#maint-prev')) {
-    $('#maint-prev').addEventListener('click', () => {
+    $('#maint-prev')?.addEventListener('click', () => {
       if (!maintCursor) return;
       maintCursor = maintCursor.m === 0 ? { y: maintCursor.y - 1, m: 11 } : { y: maintCursor.y, m: maintCursor.m - 1 };
       renderMaintCalendar();
     });
   }
   if ($('#maint-next')) {
-    $('#maint-next').addEventListener('click', () => {
+    $('#maint-next')?.addEventListener('click', () => {
       if (!maintCursor) return;
       maintCursor = maintCursor.m === 11 ? { y: maintCursor.y + 1, m: 0 } : { y: maintCursor.y, m: maintCursor.m + 1 };
       renderMaintCalendar();
@@ -8036,9 +7998,9 @@ function flashCopiedLabel(btn) {
     if (target && target.closest && target.closest('.maint-field')) return;
     hideMaintPicker();
   });
-  if ($('#maintenance-close')) $('#maintenance-close').addEventListener('click', closeMaintenanceNotice);
-  if ($('#maintenance-mask')) $('#maintenance-mask').addEventListener('click', closeMaintenanceNotice);
-  $('#device-code-copy').addEventListener('click', async () => {
+  if ($('#maintenance-close')) $('#maintenance-close')?.addEventListener('click', closeMaintenanceNotice);
+  if ($('#maintenance-mask')) $('#maintenance-mask')?.addEventListener('click', closeMaintenanceNotice);
+  $('#device-code-copy')?.addEventListener('click', async () => {
     const btn = $('#device-code-copy');
     const code = String($('#device-code').value || '').trim();
     if (!code || code === '—') { flashStatus('error', '设备码还没就绪'); return; }
@@ -8050,21 +8012,21 @@ function flashCopiedLabel(btn) {
     }
   });
   // 查相似弹窗：关闭按钮 / 点遮罩 / Esc
-  $('#similar-modal-close').addEventListener('click', closeSimilarModal);
+  $('#similar-modal-close')?.addEventListener('click', closeSimilarModal);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') closeSimilarModal();
   });
 
   // 手动选择其他事件：搜索框（输入即筛，点击结果加入已选）
-  $('#manual-search').addEventListener('input', (event) => {
+  $('#manual-search')?.addEventListener('input', (event) => {
     renderManualDropdown(event.target.value);
     $('#manual-dropdown').style.display = '';
   });
-  $('#manual-search').addEventListener('focus', () => {
+  $('#manual-search')?.addEventListener('focus', () => {
     renderManualDropdown($('#manual-search').value);
     $('#manual-dropdown').style.display = '';
   });
-  $('#manual-search').addEventListener('keydown', (event) => {
+  $('#manual-search')?.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       $('#manual-dropdown').style.display = 'none';
     } else if (event.key === 'Enter') {
